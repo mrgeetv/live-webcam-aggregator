@@ -5,8 +5,6 @@ import logging
 import threading
 from typing import TYPE_CHECKING
 
-import pytest
-
 from webcam_aggregator import store
 from webcam_aggregator.app import source_status_for
 from webcam_aggregator.catalogue import (
@@ -20,6 +18,8 @@ from webcam_aggregator.store import open_storeless
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterable, Mapping
     from pathlib import Path
+
+    import pytest
 
     from webcam_aggregator.sources.base import Source
 
@@ -1615,17 +1615,17 @@ def test_a_set_stamped_in_the_future_is_dropped(tmp_path: Path) -> None:
     _finish_all(s2, ["explore"])
 
 
-def test_a_save_that_raises_still_leaves_the_refresh_merged(tmp_path: Path) -> None:
+def test_a_title_sqlite_cannot_take_fails_the_save_not_the_merge(
+    tmp_path: Path,
+) -> None:
     # A lone surrogate (a JSON feed's "\ud800") can't be encoded for SQLite.
     cam = _make_candidate(source="explore", title="cam \ud800")
     merges: list[list[CatalogueEntry]] = []
-    s = _scheduler(
-        [_Src("explore", [cam])], merges=merges, db=store.Store(tmp_path / "s.db")
-    )
-    started = s.tick()
-    with pytest.raises(UnicodeEncodeError):
-        _finish_all(s, started)
+    db = store.Store(tmp_path / "s.db")
+    s = _scheduler([_Src("explore", [cam])], merges=merges, db=db)
+    _finish_all(s, s.tick())
     assert len(merges[-1]) == 1
+    assert db.status == "failing"
 
 
 def test_a_first_start_says_the_store_held_nothing(
@@ -1634,3 +1634,37 @@ def test_a_first_start_says_the_store_held_nothing(
     with caplog.at_level(logging.INFO, logger="webcam-aggregator.catalogue"):
         _scheduler([_Src("explore", [])])
     assert "store: loaded none; over age, so starting as new: none" in caplog.text
+
+
+def test_a_store_that_cannot_save_neither_stops_the_merge_nor_the_retries(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Playback reads only the merged catalogue, so a failing save can't touch it."""
+    db = store.Store(tmp_path / "s.db")
+    # A full disk: the file can't grow.
+    assert db.write("cap", lambda tx: tx.execute("PRAGMA max_page_count = 1"))
+    cams = [
+        _make_candidate(
+            source="explore",
+            key="hls:big",
+            target="https://explore/big.m3u8",
+            title="cam " + "x" * 100_000,
+        )
+    ]
+    clock = _Clock()
+    merges: list[list[CatalogueEntry]] = []
+    s = _scheduler([_Src("explore", cams)], db=db, clock=clock, merges=merges)
+    with caplog.at_level(logging.WARNING, logger="webcam-aggregator.store"):
+        _finish_all(s, s.tick())
+    assert len(merges[-1]) == 1
+    assert db.status == "failing"
+    assert "explore's refresh not saved" in caplog.text
+
+    uncap = "PRAGMA max_page_count = 1073741823"
+    assert db.write("uncap", lambda tx: tx.execute(uncap))
+    assert db.status == "failing"  # explore's own save is what heals it
+    clock.advance(6)
+    _finish_all(s, s.tick())
+    assert db.status == "ok"
+    assert db.read("SELECT count(*) FROM kept_cam") == [(1,)]
+    db.close()
