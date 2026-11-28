@@ -488,7 +488,8 @@ The app is two phases, decoupled by the live catalogue (`app.LiveCatalogue`):
   cams, mostly "from the web" YouTube ones. Cam pages carry NO per-cam category — it
   lives only in which category page lists the cam, so `SkylineSource` reads the
   `/en/categories.html` index → each category page for `cam -> category` (unlisted ->
-  "Other"; listed under several -> the first in the index's order). Two embed types: own
+  "Other"; listed under several -> the first in the index's order, which is why the
+  seasonal `christmas` page, listed first, maps to no category at all). Two embed types: own
   Clappr HLS (`source: "livee.m3u8?a=<token>"`, resolved at serve-time by
   `SkylineResolver` to `hd-auth.skylinewebcams.com`) and "from the web" YouTube
   (`videoId: "…"` → watch URL, dedups via `yt:`); an offline page's JSON-LD can still

@@ -43,7 +43,11 @@ _CATEGORY: dict[str, str | None] = {
     "animals": "Animals",
     "unesco": "Sights",
     "volcanoes": "Volcanoes",
+    "etna": "Volcanoes",
+    # Not categories: "from the web" embeds, and a seasonal page listed ahead of the
+    # cams' real categories, which would win as a cam's first listing.
     "live-web": None,
+    "christmas": None,
 }
 
 # Skyline's category index lists every category page; crawling it (vs hardcoding the
