@@ -61,6 +61,37 @@ def test_removed_catalogue_interval_warns(caplog: pytest.LogCaptureFixture) -> N
     assert "SOURCE_INTERVAL_HOURS" in caplog.text  # points at its replacement
 
 
+def test_source_budget_parses_name_count_pairs() -> None:
+    c = config.load(
+        {"YOUTUBE_API_KEY": "k", "SOURCE_BUDGET": " cxtvlive=120, windy = 3000 "}
+    )
+    assert c.source_budget == {"cxtvlive": 120, "windy": 3000}
+
+
+def test_bad_source_budget_entries_warn_and_are_skipped(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    with caplog.at_level(logging.WARNING, logger="webcam-aggregator.config"):
+        c = config.load(
+            {
+                "YOUTUBE_API_KEY": "k",
+                "SOURCE_BUDGET": "cxtvlive=120,windy=lots,skyline=0,feratel=1.5,"
+                "hdontap=-2,explore,=3",
+            }
+        )
+    assert c.source_budget == {"cxtvlive": 120}
+    for bad in (
+        "windy=lots",
+        "skyline=0",
+        "feratel=1.5",
+        "hdontap=-2",
+        "'explore'",
+        "'=3'",
+    ):
+        assert bad in caplog.text
+    assert "SOURCE_BUDGET" in caplog.text
+
+
 def test_new_field_defaults() -> None:
     c = config.load({"YOUTUBE_API_KEY": "k"})
     assert c.search_query  # non-empty built-in default
@@ -171,6 +202,7 @@ def test_blank_env_vars_mean_unset_not_invalid(
                 "YOUTUBE_API_KEY": "k",
                 "CATALOGUE_INTERVAL_HOURS": "",
                 "SOURCE_INTERVAL_HOURS": "",
+                "SOURCE_BUDGET": "",
                 "MAX_PARALLEL_SOURCES": "",
                 "PROXY_YOUTUBE": "",
                 "SEARCH_QUERY": "",
@@ -178,6 +210,7 @@ def test_blank_env_vars_mean_unset_not_invalid(
             }
         )
     assert c.source_interval_hours == {}
+    assert c.source_budget == {}
     assert c.max_parallel_sources == 4
     assert c.proxy_youtube is False
     assert c.search_query  # falls back to the built-in default

@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import logging
 import re
+from dataclasses import replace
 from typing import override
 
 from webcam_aggregator.extractors.skyline import stream_token
@@ -142,7 +143,7 @@ class SkylineSource(HtmlScraperSource[_Ctx]):
     def _page_meta(self, html: str, url: str) -> tuple[str | None, _Ctx]:
         m = _H1.search(html)
         name = _LIVECAM_SUFFIX.sub("", decode_entities(m.group(1)).strip()) if m else ""
-        return self._cat.get(url), (name, _breadcrumb_geo(html))
+        return None, (name, _breadcrumb_geo(html))
 
     @override
     def _title_for(
@@ -150,7 +151,11 @@ class SkylineSource(HtmlScraperSource[_Ctx]):
     ) -> str:
         name, geo = ctx
         # geo is the breadcrumb (English place names), not the native URL path.
-        return with_location_parts(name, geo, drop=category or "")
+        return with_location_parts(name, geo)
+
+    @override
+    def _listed(self, cam: Candidate) -> Candidate:
+        return replace(cam, category=self._cat.get(cam.source_page_url))
 
     @override
     def _candidates(self, html: str, url: str) -> list[Candidate]:

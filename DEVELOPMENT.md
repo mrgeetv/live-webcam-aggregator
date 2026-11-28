@@ -60,6 +60,7 @@ Configure these in your `.env` file or pass directly to docker-compose.
 | `PROXY_YOUTUBE` | `false` | `true` proxies YouTube through the server (survives the ~6h token expiry, trims DVR to the live edge); `false` (default) redirects players direct to YouTube (lower latency, stops at token expiry; a player retrying a stream that failed gets a freshly resolved one) |
 | `PUBLIC_BASE_URL` | `http://localhost:8000` | Base URL used in playlist and manifest links |
 | `SCRAPE_WORKERS` | `min(16, cpu×4)` | Per-source concurrency for scraping + liveness; refreshes also run in parallel, so peak concurrency ≈ this × the number running at once. A host answering 429/503 is backed off adaptively (see *Per-host pacing*), so the effective rate to that host can drop below what this implies |
+| `SOURCE_BUDGET` | (none) | `name=pages,…` caps on a page-scraping source's fresh cam-page fetches per refresh (its `budget`, uncapped by default); an unknown name, a source off the page cache, or a bad value warns and that source keeps its default |
 | `SOURCE_INTERVAL_HOURS` | per source | `name=hours,…` overrides of each source's refresh interval (its `interval_hours`); an unknown name or bad value warns and that source keeps its default |
 | `SEARCH_QUERY` | built-in webcam query | YouTube search terms (`\|`=OR, space=AND, `-`=exclude) |
 | `YOUTUBE_API_KEY` | (required) | YouTube Data API v3 key |
@@ -205,6 +206,7 @@ live-webcam-aggregator/
 │       │   ├── viewsurf.py     # Viewsurf extractor (joada embed uuid -> HLS)
 │       │   └── wetmet.py       # WetMet widget frame -> signed Wowza HLS
 │       └── sources/            # Stream discovery sources
+│           ├── base.py         # Source protocol, extraction ladder, the HtmlScraperSource crawl
 │           ├── youtube_api.py  # YouTube Data API v3 source
 │           ├── worldcams.py    # worldcams.tv scraper source
 │           ├── cxtvlive.py     # CXTV Live scraper source
@@ -219,6 +221,7 @@ live-webcam-aggregator/
 │           ├── livefromiceland.py  # Live from Iceland scraper source (ipcamlive embeds)
 │           ├── livespotting.py # livespotting.tv player-API source (direct HLS)
 │           ├── ozolio.py       # Ozolio scraper source (sitemap -> explore-page targets)
+│           ├── page_cache.py   # Discovery cache: page records, selection, budget, guards
 │           ├── resortcams.py   # ResortCams scraper source (sitemap -> direct HLS)
 │           ├── shareju.py      # Share-Ju (its-i.com) JSON-LD index -> Japanese YouTube lives
 │           ├── skyline.py      # SkylineWebcams sitemap -> cam pages (own HLS / YouTube)
@@ -308,9 +311,10 @@ extractor ran and failed), `dead-manifest` (resolved, but the manifest, or a mas
 playlist's first variant, is dead, isn't HLS, or is an *empty* playlist — an expired
 CDN token typically answers 200 with a well-formed HLS document listing no segments,
 so content is checked, not the header; a variant that fails to fetch counts as dead
-only on a 404, 410 or 500)
-and `yt-offline` (the YouTube Data API says it isn't live — a spike across every source
-at once means a Data API problem, not a cam problem).
+only on a 404, 410 or 500), `unreachable` (a fetch got no answer: a timeout, a
+refused connection, DNS, the pacer's backoff, or a 429, 502, 503 or 504; it says
+nothing about the cam) and `yt-offline` (the YouTube Data API says it isn't live — a spike across every
+source at once means a Data API problem, not a cam problem).
 
 At `DEBUG` you additionally get per-request access logging (minus `/health`) and the
 per-cam detail behind those counts: the specific target URLs with no extractor, each
@@ -353,6 +357,12 @@ store: explore's refresh not saved, carrying on in memory — OperationalError (
 store: writing again
 ```
 
+A scraper's page records fail the same way, but only the first failure logs its own
+`WARNING`; the rest are counted once per refresh:
+`store: 1650 of skyline's page-record writes not saved, carrying on in memory`. They
+share the source's failing state with its refresh save, so the next save that
+succeeds clears both.
+
 Live process memory (`rss_mb`), each source's **raw** last-refresh outcome
 (`kept`/`discovered`/`crashed`/`status`) and refresh times
 (`last_refresh_at`/`last_refresh_seconds`/`interval_hours`), a `healthy` rollup
@@ -364,6 +374,33 @@ deliberately WHAT-only — the per-host/per-reason detail above lives on the log
 lines. The per-source counts stay raw even when the empty-guard is still serving a
 failed source's kept set, so a failure surfaces immediately. See the
 *Monitoring* section in the README for the payload shape and the state table.
+
+### Page cache
+
+A scraper fetches only the cam pages that are new, due (a record serves for 3.5–7
+days), evicted (a reused record whose cam failed liveness as `dead-manifest` or
+`resolve-failed`) or made by an older `record_version`; the rest serve from their
+records. A reused page whose cams are all `yt-offline` is due again within a day. So
+after the first refresh a source's `fetched` counts are a fraction of its page count,
+and that's normal. Guards stop a block emptying the records, each logging a `WARNING`
+on the source:
+
+```text
+skyline: 12 fetched pages came back empty while no page showed cams; a soft block? keeping their records
+skyline: stopped fetching after 20 pages, most of the last 20 refused (blocked?); 2400 pages not fetched serve their records, if any
+skyline: the last 5 fresh fetches were all refused (blocked?)
+skyline: index lists 300 pages, under half the 6000 it listed before; keeping the records of the pages it left out
+skyline: index has listed under half its pages 2 refreshes in a row; dropping the records of the 5700 pages it left out
+skyline: liveness would evict 900 of 1600 reused page records at once; a probe-side outage? keeping them
+```
+
+A failed page fetch keeps the page's old record and is retried first next refresh;
+after three failures in a row it waits as a fresh record would (a day, for a page that
+never had one). A failed extra hop (such as whatsupcams' stream API) counts the same,
+except a 404 or 410, which says that embed is gone. A 404 or 410 on the page itself
+empties its record at once; an empty 200 does only while other pages still show cams,
+and a page that had cams must answer empty twice. An index that failed to fetch in
+part drops no records.
 
 ### Playback failures
 
@@ -501,14 +538,17 @@ never touches a cam that already has a real or `Unmapped` category.
 
 Suspect config logs a `WARNING` at startup rather than failing silently: a non-numeric
 `SCRAPE_WORKERS`/`MAX_PARALLEL_SOURCES`, a bad entry or unknown source name in
-`SOURCE_INTERVAL_HOURS`, a non-`true`/`false` `PROXY_YOUTUBE`, an
+`SOURCE_INTERVAL_HOURS` or `SOURCE_BUDGET`, a non-`true`/`false` `PROXY_YOUTUBE`, an
 unknown `LOG_LEVEL`, a `localhost` `PUBLIC_BASE_URL` (unreachable by remote players),
 an unknown name in `EXCLUDE_CATEGORIES`, or a `CATALOGUE_INTERVAL_HOURS` that is still
 set (it no longer does anything).
 
 Memory peaks **while big sources refresh together**: up to `MAX_PARALLEL_SOURCES`
 refreshes run at once, each fetching + liveness-checking its site with
-`SCRAPE_WORKERS` threads, and it settles back as they finish. That is the high-water
+`SCRAPE_WORKERS` threads, and it settles back as they finish. A scraper's first
+refresh (or one after its records were lost) fetches every page; later ones fetch only
+the new and due pages, though each still holds its page records in memory while it
+runs. That is the high-water
 mark, not a leak — peak concurrency is ~`MAX_PARALLEL_SOURCES` × `SCRAPE_WORKERS`.
 Lower `SCRAPE_WORKERS` to reduce that peak.
 

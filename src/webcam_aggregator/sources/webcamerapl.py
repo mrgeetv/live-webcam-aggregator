@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import re
 import string
+from dataclasses import replace
 from typing import TYPE_CHECKING, override
 from urllib.parse import urlsplit
 
@@ -163,9 +164,17 @@ class WebcameraPlSource(HtmlScraperSource[str]):
     @override
     def _page_meta(self, html: str, url: str) -> tuple[str | None, str]:
         m = _H1.search(html)
-        raw = decode_entities(m.group(1)).strip() if m else self._names.get(url, "")
-        title = _BADGE.sub("", raw).strip() or _slug_title(url)
-        return self._cats.get(url), title
+        return None, _BADGE.sub("", decode_entities(m.group(1))).strip() if m else ""
+
+    @override
+    def _listed(self, cam: Candidate) -> Candidate:
+        url = cam.source_page_url
+        title = (
+            cam.title
+            or _BADGE.sub("", self._names.get(url, "")).strip()
+            or _slug_title(url)
+        )
+        return replace(cam, title=title, category=self._cats.get(url))
 
     @override
     def _candidates(self, html: str, url: str) -> Iterable[Candidate]:

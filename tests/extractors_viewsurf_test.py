@@ -3,6 +3,7 @@ from typing import TYPE_CHECKING
 import pytest
 
 from webcam_aggregator.extractors.viewsurf import ViewsurfResolver
+from webcam_aggregator.models import UnansweredError
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -65,6 +66,17 @@ def test_viewsurf_falls_back_to_second_api_host() -> None:
 def test_viewsurf_all_api_hosts_down_raises() -> None:
     with pytest.raises(ValueError, match="no manifest from any api host"):
         ViewsurfResolver(_fetch({}, [])).resolve(_TARGET)
+
+
+def test_viewsurf_with_no_host_answering_says_so() -> None:
+    def unanswered(_url: str) -> str:
+        msg = "resolver fetch failed: timeout"
+        raise UnansweredError(msg)
+
+    with pytest.raises(UnansweredError):
+        ViewsurfResolver(unanswered).resolve(
+            "https://platforms5.joada.net/embeded/embeded.html?uuid=abc-123&type=live"
+        )
 
 
 def test_viewsurf_non_json_on_first_host_falls_back_to_second() -> None:

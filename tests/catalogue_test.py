@@ -3,7 +3,9 @@ from __future__ import annotations
 import contextlib
 import logging
 import threading
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, override
+
+import pytest
 
 from webcam_aggregator import store
 from webcam_aggregator.app import source_status_for
@@ -13,13 +15,13 @@ from webcam_aggregator.catalogue import (
     Scheduler,
 )
 from webcam_aggregator.models import Candidate, CatalogueEntry
+from webcam_aggregator.sources.base import HtmlScraperSource
+from webcam_aggregator.sources.page_cache import PageCache
 from webcam_aggregator.store import open_storeless
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterable, Mapping
     from pathlib import Path
-
-    import pytest
 
     from webcam_aggregator.sources.base import Source
 
@@ -1668,3 +1670,58 @@ def test_a_store_that_cannot_save_neither_stops_the_merge_nor_the_retries(
     assert db.status == "ok"
     assert db.read("SELECT count(*) FROM kept_cam") == [(1,)]
     db.close()
+
+
+class _PagesSrc(HtmlScraperSource[None]):
+    """A page-cached scraper whose pages each hold one direct HLS stream."""
+
+    name: str = "paged"
+    interval_hours: float = 6
+    fetched: list[str]
+
+    def __init__(self, pages: PageCache) -> None:
+        super().__init__(self, pages=pages)
+        self.fetched = []
+
+    def get(self, url: str, _timeout: float = 20.0, /) -> str | None:
+        self.fetched.append(url)
+        return f"<video src='https://cdn.example/{url[-1]}.m3u8'>"
+
+    @override
+    def _page_urls(self) -> list[str]:
+        return ["https://s/0", "https://s/1"]
+
+    @override
+    def _page_meta(self, html: str, url: str) -> tuple[str | None, None]:
+        return None, None
+
+    @override
+    def _title_for(
+        self, cand: Candidate, url: str, category: str | None, ctx: None
+    ) -> str:
+        return url
+
+
+@pytest.mark.parametrize(
+    ("reason", "refetched"),
+    [("dead-manifest", ["https://s/0"]), ("unreachable", [])],
+)
+def test_a_reused_page_whose_cam_fails_liveness_is_fetched_again(
+    tmp_path: Path, reason: str, refetched: list[str]
+) -> None:
+    clock = _Clock()
+    src = _PagesSrc(PageCache(store.Store(tmp_path / "s.db"), "paged", clock=clock))
+    dead = {
+        "https://cdn.example/0.m3u8": reason,
+        "https://cdn.example/1.m3u8": "no-extractor",
+    }
+    s = _scheduler([src], drop_reason_for=lambda c: dead.get(c.target_url), clock=clock)
+    _finish_all(s, s.tick())  # fresh fetches: a dead cam keeps its record
+    clock.advance(7)
+    _finish_all(s, s.tick())  # both reused; page 0's dead cam evicts its record
+    src.fetched.clear()
+    clock.advance(7)
+
+    _finish_all(s, s.tick())
+
+    assert src.fetched == refetched

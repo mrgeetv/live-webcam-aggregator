@@ -7,6 +7,7 @@ import re
 from typing import TYPE_CHECKING
 
 from webcam_aggregator.extractors.base import Resolved
+from webcam_aggregator.models import UnansweredError
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -49,11 +50,16 @@ class ViewsurfResolver:
         # raised fetch), so treat a non-JSON body as a failure and fall through to the
         # next host too — not just a raised one.
         doc: dict[str, object] | None = None
+        answered = False
         for host in _API_HOSTS:
             try:
                 body = self._fetch(f"{host}/api/videos/manifest/{uuid}")
-            except ValueError:
+            except UnansweredError:
                 continue
+            except ValueError:
+                answered = True
+                continue
+            answered = True
             try:
                 parsed = json.loads(body)
             except ValueError:
@@ -63,7 +69,7 @@ class ViewsurfResolver:
                 break
         if doc is None:
             msg = "viewsurf: no manifest from any api host"
-            raise ValueError(msg)
+            raise ValueError(msg) if answered else UnansweredError(msg)
         m3u8 = doc.get("m3u8")
         if not isinstance(m3u8, str) or not m3u8:
             msg = "viewsurf: no m3u8 in manifest api response"

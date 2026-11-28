@@ -41,6 +41,7 @@ from webcam_aggregator.extractors.wetmet import WetmetResolver
 from webcam_aggregator.extractors.ytdlp import YtDlpExtractor
 from webcam_aggregator.fetch import (
     MANIFEST_MAX_BYTES,
+    NO_ANSWER,
     Fetcher,
     FetcherPostProtocol,
     FetchStats,
@@ -52,8 +53,10 @@ from webcam_aggregator.models import (
     DEAD_MANIFEST,
     NO_EXTRACTOR,
     RESOLVE_FAILED,
+    UNREACHABLE,
     Candidate,
     CatalogueEntry,
+    UnansweredError,
 )
 from webcam_aggregator.registry import Registry
 from webcam_aggregator.serving import (
@@ -66,6 +69,7 @@ from webcam_aggregator.serving import (
     serve_stream,
 )
 from webcam_aggregator.sources.airportwebcams import AirportWebcamsSource
+from webcam_aggregator.sources.base import HtmlScraperSource
 from webcam_aggregator.sources.beachcam import BeachcamSource
 from webcam_aggregator.sources.camscape import CamscapeSource
 from webcam_aggregator.sources.camsecure import CamSecureSource
@@ -77,6 +81,7 @@ from webcam_aggregator.sources.hdontap import HdOnTapSource
 from webcam_aggregator.sources.livefromiceland import LiveFromIcelandSource
 from webcam_aggregator.sources.livespotting import LivespottingSource
 from webcam_aggregator.sources.ozolio import OzolioSource
+from webcam_aggregator.sources.page_cache import PageCache
 from webcam_aggregator.sources.resortcams import ResortCamsSource
 from webcam_aggregator.sources.shareju import SharejuSource
 from webcam_aggregator.sources.skyline import SkylineSource
@@ -127,6 +132,10 @@ def origin_of(url: str) -> str:
     return f"{p.scheme}://{p.hostname}/"
 
 
+def _fetch_error(outcome: str, msg: str) -> ValueError:
+    return UnansweredError(msg) if outcome in NO_ANSWER else ValueError(msg)
+
+
 def _resolver_get(fetcher: Fetcher) -> Callable[[str], str]:
     def get_text(url: str) -> str:
         body, outcome = fetcher.get_with_outcome(url)
@@ -137,7 +146,7 @@ def _resolver_get(fetcher: Fetcher) -> Callable[[str], str]:
             # truncated), making the count unreadable. The URL is already logged at
             # DEBUG by liveness, and serve-time failures log the cam's target.
             msg = f"resolver fetch failed: {outcome}"
-            raise ValueError(msg)
+            raise _fetch_error(outcome, msg)
         return body
 
     return get_text
@@ -156,7 +165,7 @@ def _baltic_post(fetcher: FetcherPostProtocol) -> Callable[[str, dict[str, str]]
             # No URL for the same reason as _resolver_get: the message becomes an
             # aggregated INFO detail.
             msg = f"resolver post failed: {outcome}"
-            raise ValueError(msg)
+            raise _fetch_error(outcome, msg)
         return body
 
     return post
@@ -325,38 +334,50 @@ def make_liveness_check(
             # It is aggregated at INFO, so any URL it quotes is trimmed, query and
             # all: a cam's id would split one failure mode into a bucket per cam.
             detail = trim_urls(str(exc), keep_ids=False)[:_DETAIL_CHARS]
-            return f"{RESOLVE_FAILED}:{detail}"
+            label = UNREACHABLE if isinstance(exc, UnansweredError) else RESOLVE_FAILED
+            return f"{label}:{detail}"
         if r.stream_type != "hls":
             return None  # mp4/other: trust the resolve
-        # Actually fetch the HLS manifest — DirectHls/ipcamlive resolve without
-        # fetching, so this is what catches offline (404), DASH, and the empty
-        # playlist a CDN serves for an expired token (a 200 that looks like HLS
-        # until you notice it lists nothing — see serving.is_playable_manifest).
-        manifest, _ = fetch(r.url)
-        if manifest is None or not is_playable_manifest(manifest):
-            log.debug("liveness: dead/non-HLS manifest %s -> %s", c.target_url, r.url)
-            return DEAD_MANIFEST
-        # A master can answer 200 while the variant behind it is gone (an empty
-        # body, a header-only stub, a 404 chunklist), so judge the variant a player
-        # starts on as well.
-        if "#EXT-X-STREAM-INF" in manifest and not variant_alive(c, manifest, r.url):
-            return DEAD_MANIFEST
-        return None
-
-    def variant_alive(c: Candidate, master: str, url: str) -> bool:
-        variant = first_variant(master, url)
-        if variant is None:
-            log.debug("liveness: master names no variant %s", c.target_url)
-            return False
-        body, outcome = fetch(variant)
-        if (body is not None and not is_playable_manifest(body)) or (
-            outcome in _VARIANT_GONE
-        ):
-            log.debug("liveness: dead variant %s -> %s", c.target_url, variant)
-            return False
-        return True
+        return _manifest_verdict(fetch, c, r.url)
 
     return check
+
+
+def _manifest_verdict(
+    fetch: Callable[[str], tuple[str | None, str]], c: Candidate, url: str
+) -> str | None:
+    # Actually fetch the HLS manifest — DirectHls/ipcamlive resolve without
+    # fetching, so this is what catches offline (404), DASH, and the empty
+    # playlist a CDN serves for an expired token (a 200 that looks like HLS
+    # until you notice it lists nothing — see serving.is_playable_manifest).
+    manifest, outcome = fetch(url)
+    if manifest is None and outcome in NO_ANSWER:
+        return UNREACHABLE
+    if manifest is None or not is_playable_manifest(manifest):
+        log.debug("liveness: dead/non-HLS manifest %s -> %s", c.target_url, url)
+        return DEAD_MANIFEST
+    # A master can answer 200 while the variant behind it is gone (an empty
+    # body, a header-only stub, a 404 chunklist), so judge the variant a player
+    # starts on as well.
+    if "#EXT-X-STREAM-INF" in manifest and not _variant_alive(fetch, c, manifest, url):
+        return DEAD_MANIFEST
+    return None
+
+
+def _variant_alive(
+    fetch: Callable[[str], tuple[str | None, str]], c: Candidate, master: str, url: str
+) -> bool:
+    variant = first_variant(master, url)
+    if variant is None:
+        log.debug("liveness: master names no variant %s", c.target_url)
+        return False
+    body, outcome = fetch(variant)
+    if (body is not None and not is_playable_manifest(body)) or (
+        outcome in _VARIANT_GONE
+    ):
+        log.debug("liveness: dead variant %s -> %s", c.target_url, variant)
+        return False
+    return True
 
 
 @dataclass(frozen=True)
@@ -673,9 +694,16 @@ def _youtube_source(cfg: config.Config) -> YoutubeApiSource | None:
 
 
 def _build_sources(
-    yt_source: YoutubeApiSource | None, pacer: HostPacer
+    yt_source: YoutubeApiSource | None,
+    pacer: HostPacer,
+    store: Store,
+    budgets: Mapping[str, int],
 ) -> tuple[list[Source], dict[str, FetchStats]]:
-    """Build every active source, each with its own fetcher, and their fetch stats."""
+    """Build every active source, each with its own fetcher, and their fetch stats.
+
+    Each scraper on `HtmlScraperSource` also gets its page records in `store`, and
+    its budget from `budgets` where that overrides it.
+    """
     # One Fetcher — and one FetchStats — PER SOURCE. A shared fetcher could not say
     # which source's fetches failed, and a process-global counter would also collect
     # serve-time player traffic between refreshes, so the line meant to explain an
@@ -689,31 +717,47 @@ def _build_sources(
         source_stats[name] = stats
         return Fetcher(stats=stats, pacer=pacer, impersonate=impersonate)
 
+    paged: set[str] = set()
+
+    def _pages(name: str) -> PageCache:
+        paged.add(name)
+        return PageCache(store, name)
+
     active_sources: list[Source] = [
         s
         for s in (
             yt_source,  # googleapiclient, not Fetcher — no fetch stats to collect
-            WorldcamsSource(_source_fetcher("worldcams")),
-            CxtvliveSource(_source_fetcher("cxtvlive", impersonate=True)),
-            SkylineSource(_source_fetcher("skyline")),
-            CamscapeSource(_source_fetcher("camscape")),
+            WorldcamsSource(_source_fetcher("worldcams"), pages=_pages("worldcams")),
+            CxtvliveSource(
+                _source_fetcher("cxtvlive", impersonate=True), pages=_pages("cxtvlive")
+            ),
+            SkylineSource(_source_fetcher("skyline"), pages=_pages("skyline")),
+            CamscapeSource(_source_fetcher("camscape"), pages=_pages("camscape")),
             EarthCamSource(_source_fetcher("earthcam")),
-            CamSecureSource(_source_fetcher("camsecure")),
+            CamSecureSource(_source_fetcher("camsecure"), pages=_pages("camsecure")),
             ExploreOrgSource(_source_fetcher("explore")),
             WildlifeTrustsSource(_source_fetcher("wildlife-trusts", impersonate=True)),
             LivespottingSource(_source_fetcher("livespotting")),
-            LiveFromIcelandSource(_source_fetcher("livefromiceland")),
-            BeachcamSource(_source_fetcher("beachcam")),
-            ResortCamsSource(_source_fetcher("resortcams")),
-            HdOnTapSource(_source_fetcher("hdontap")),
-            OzolioSource(_source_fetcher("ozolio")),
-            FeratelSource(_source_fetcher("feratel")),
-            WhatsupcamsSource(_source_fetcher("whatsupcams")),
-            ViewsurfSource(_source_fetcher("viewsurf")),
-            WebcameraPlSource(_source_fetcher("webcamerapl")),
-            AirportWebcamsSource(_source_fetcher("airportwebcams")),
+            LiveFromIcelandSource(
+                _source_fetcher("livefromiceland"), pages=_pages("livefromiceland")
+            ),
+            BeachcamSource(_source_fetcher("beachcam"), pages=_pages("beachcam")),
+            ResortCamsSource(_source_fetcher("resortcams"), pages=_pages("resortcams")),
+            HdOnTapSource(_source_fetcher("hdontap"), pages=_pages("hdontap")),
+            OzolioSource(_source_fetcher("ozolio"), pages=_pages("ozolio")),
+            FeratelSource(_source_fetcher("feratel"), pages=_pages("feratel")),
+            WhatsupcamsSource(
+                _source_fetcher("whatsupcams"), pages=_pages("whatsupcams")
+            ),
+            ViewsurfSource(_source_fetcher("viewsurf"), pages=_pages("viewsurf")),
+            WebcameraPlSource(
+                _source_fetcher("webcamerapl"), pages=_pages("webcamerapl")
+            ),
+            AirportWebcamsSource(
+                _source_fetcher("airportwebcams"), pages=_pages("airportwebcams")
+            ),
             SharejuSource(_source_fetcher("shareju")),
-            TomarigiSource(_source_fetcher("tomarigi")),
+            TomarigiSource(_source_fetcher("tomarigi"), pages=_pages("tomarigi")),
             WindySource(_source_fetcher("windy")),
         )
         if s is not None
@@ -724,8 +768,30 @@ def _build_sources(
     if unmapped:
         msg = f"source_stats key mismatch: {sorted(unmapped)}"
         raise ValueError(msg)
-
+    # Likewise every scraper on the base must be on the page cache.
+    scrapers = [s for s in active_sources if isinstance(s, HtmlScraperSource)]
+    uncached = {s.name for s in scrapers} - paged
+    if uncached:
+        msg = f"scrapers without page records: {sorted(uncached)}"
+        raise ValueError(msg)
+    _apply_budgets(scrapers, budgets)
     return active_sources, source_stats
+
+
+def _apply_budgets(
+    scrapers: list[HtmlScraperSource[Any]], overrides: Mapping[str, int]
+) -> None:
+    """Set each override on its scraper; any other name warns and is ignored."""
+    for s in scrapers:
+        if s.name in overrides:
+            s.budget = overrides[s.name]
+    unknown = sorted(set(overrides) - {s.name for s in scrapers})
+    if unknown:
+        log.warning(
+            "SOURCE_BUDGET: ignoring %s, not a page-cached source (those are: %s)",
+            ", ".join(unknown),
+            ", ".join(sorted(s.name for s in scrapers)),
+        )
 
 
 def _youtube_live_for(
@@ -828,9 +894,11 @@ def build_app(cfg: config.Config, db_path: Path = DB_PATH) -> App:
     pacer = HostPacer()
     cache, resolve_build, resolver_stats = _build_resolvers(pacer)
     yt_source = _youtube_source(cfg)
-    active_sources, source_stats = _build_sources(yt_source, pacer)
-    catalogue = LiveCatalogue()
     store = open_store(db_path)
+    active_sources, source_stats = _build_sources(
+        yt_source, pacer, store, cfg.source_budget
+    )
+    catalogue = LiveCatalogue()
     # delay=0: liveness verify-fetches hit CDNs (not the scraped sites) and run
     # concurrently, so politeness spacing isn't needed here. retries=2 so a paced
     # 503 gets its post-cooldown retry (range(retries) means retries=1 is ZERO

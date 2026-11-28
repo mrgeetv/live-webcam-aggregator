@@ -36,4 +36,33 @@ MIGRATIONS: tuple[tuple[str, ...], ...] = (
             PRIMARY KEY (source, pos)
         ) STRICT""",
     ),
+    (  # 1 -> 2
+        # The discovery cache: one row per page a scraper's index lists, and the
+        # page record its last fetch left. fetched_at NULL means no record (never
+        # fetched, or evicted): fetch it first. A record with no page_cam rows is a
+        # page that held no cams.
+        """CREATE TABLE page (
+            source TEXT NOT NULL,
+            page_url TEXT NOT NULL,
+            fetched_at INTEGER,
+            due_at INTEGER,
+            failures INTEGER NOT NULL DEFAULT 0,
+            record_version TEXT,
+            PRIMARY KEY (source, page_url)
+        ) STRICT""",
+        # The cams a page record holds, titled; `pos` keeps the page's order.
+        """CREATE TABLE page_cam (
+            source TEXT NOT NULL,
+            page_url TEXT NOT NULL,
+            pos INTEGER NOT NULL,
+            title TEXT NOT NULL,
+            angle_key TEXT,
+            category TEXT,
+            target_url TEXT NOT NULL,
+            predisc_key TEXT,
+            PRIMARY KEY (source, page_url, pos),
+            FOREIGN KEY (source, page_url) REFERENCES page (source, page_url)
+                ON DELETE CASCADE
+        ) STRICT""",
+    ),
 )

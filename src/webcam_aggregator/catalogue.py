@@ -16,13 +16,15 @@ from webcam_aggregator.categories import category_from_title, map_category
 from webcam_aggregator.dedup import dedupe
 from webcam_aggregator.fetch import OK, thread_map
 from webcam_aggregator.models import (
+    DEAD_MANIFEST,
     NO_EXTRACTOR,
+    RESOLVE_FAILED,
     YT_OFFLINE,
     Candidate,
     CatalogueEntry,
     stable_id,
 )
-from webcam_aggregator.sources.base import Source, decode_entities
+from webcam_aggregator.sources.base import HtmlScraperSource, Source, decode_entities
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterable, Mapping
@@ -396,6 +398,10 @@ def _record_refresh(
     return kept
 
 
+# The liveness verdicts that evict the page record a cam came from.
+_STALE_RECORD = frozenset({DEAD_MANIFEST, RESOLVE_FAILED})
+
+
 def _refresh(
     src: Source,
     verdicts: VerdictTable,
@@ -422,6 +428,23 @@ def _refresh(
         with yt_lock:
             live: Mapping[str, str] = youtube_live(yt_ids) if yt_ids else {}
         reasons = thread_map(lambda c: verdicts.drop_reason(c, live), cands)
+        if isinstance(src, HtmlScraperSource):
+            # A reused page record whose cam fails liveness may only have gone stale
+            # (a lapsed token, a changed embed, a YouTube cam on a new broadcast), so
+            # the page cache has its page fetched again.
+            labels = [r.partition(":")[0] if r else None for r in reasons]
+            src.evict(
+                {
+                    c.target_url
+                    for c, r in zip(cands, labels, strict=True)
+                    if r in _STALE_RECORD
+                },
+                {
+                    c.target_url
+                    for c, r in zip(cands, labels, strict=True)
+                    if r == YT_OFFLINE
+                },
+            )
         return _tally(src.name, cands, reasons, live)
     except Exception:
         log.exception("source %s liveness filter failed", src.name)
@@ -535,6 +558,7 @@ class Scheduler:
             "FROM source s LEFT JOIN kept_cam k ON k.source = s.name "
             "ORDER BY s.name, k.pos"
         )
+        rows = rows or []  # unreadable: a cold start
         now = self._clock()
         restored: dict[str, Hist] = {}
         stale: set[str] = set()
@@ -625,7 +649,7 @@ class Scheduler:
                 ),
             )
 
-        self._store.write(f"{name}'s refresh", write)
+        self._store.write(f"{name}'s refresh", write, key=name)
 
     def _due_at(self, name: str) -> float:
         last = self.history[name].last_refresh_at

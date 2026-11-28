@@ -141,20 +141,60 @@ The app is two phases, decoupled by the live catalogue (`app.LiveCatalogue`):
   Override `_candidates(html, url)` too when a site's embeds aren't in the standard
   ladder (e.g. Skyline's Clappr token / a `videoId` JS var → a page or watch URL), or
   when the stream takes a second hop: a player page (camsecure) or a stream API
-  (whatsupcams) is fetched inside `_candidates`. Each base worker runs one page's
+  (whatsupcams) is fetched inside `_candidates`. Override `_listed(cam)` when the
+  index, not the page, gives a cam's category, name or place (skyline, cxtvlive,
+  webcamera.pl): those hooks then say only what the page says. Each base worker runs one page's
   whole step (fetch, `_page_meta`, `_candidates`, titles), so a second hop is as
   concurrent as the first and the stream carries cams, not page bodies; the hooks
   therefore run on worker threads and must not mutate the source (per-refresh state is
   built in `_page_urls`). A stream on several pages is yielded once per page, and
   `dedupe()` merges the copies by the same rule it applies across sources; the base
-  never drops them itself. Any other fetch map whose results are page bodies (a
+  never drops them itself. **The page cache comes free from the base**
+  (`sources/page_cache.py`): the index is read every refresh, but a page is fetched
+  only when it has no record (new, evicted, or listed with a `<lastmod>` newer than
+  its record: return a `{url: lastmod}` dict from `_page_urls`, via
+  `base.sitemap_lastmods`, when the index carries one) or its record is due (after a
+  random 50-100% of the class's `max_age_days`), up to the class's `budget` (None =
+  uncapped; `SOURCE_BUDGET` overrides it). Selection takes failed pages first, then
+  those with no record, then the due and evicted, oldest record first. A record is
+  what the PAGE said, its titled cams, never its body or a token: anything the index
+  says (skyline's category, cxtvlive's geo) goes on in the `_listed` hook, which the
+  base runs on every cam it yields, fetched or reused, so it is never frozen into a
+  record. A change to what pages yield bumps the source's `record_version` (or the
+  base's `RECORD_VERSION`): records from another version are due at once, serving until
+  re-fetched, and a hook in `.claude/settings.json` reminds whoever edits a source. A
+  page step's verdict is every fetch it made, noted per thread by
+  `page_cache.StepFetch`, so a hop that fails counts against its page (a hop's 404/410
+  is an answer, not a failure): a hook's fetches must stay on the step's thread. A
+  failed fetch keeps the old record and is retried first; three in a row wait like a
+  fresh record (a page with no record yet, a day). A 404/410 writes an empty record.
+  An empty 200 is believed only while the site still shows cams, judged on telling
+  answers (a page with cams, or one that had cams going empty for the first time): the
+  refresh's own when it has 5, else the latest 5 across refreshes, else the last
+  verdict. A page that had cams must answer empty twice;
+  otherwise it counts as a failure and WARNs as a soft block, so a challenge page can't
+  blank the records, a first crawl's included. Liveness acts on REUSED records only (a
+  freshly fetched one stands: fetching it again finds the same targets): a
+  `dead-manifest` or `resolve-failed` cam evicts its record (due at once, its cams
+  kept until the re-fetch), unless 80% of the reused cams fail across at least 5 pages
+  (a probe-side outage, WARNed); a page whose cams are
+  all `yt-offline` is due within a day, since it may now embed a new broadcast. Only a
+  real answer evicts: a fetch that got none (`fetch.NO_ANSWER`) is `unreachable`.
+  Early stop, and a WARNING on 5 refusals in a row, count the page's own fetch over the
+  last 20, across refreshes. An index with any failed fetch adds pages but drops none,
+  and one under half its last size drops nothing until it stays that small a second
+  refresh. A failed store read crawls as if there were no records and writes none.
+  Sources off the base stay uncached: the API-fed ones (explore,
+  earthcam, shareju, livespotting, youtube-api), windy with its own rotation, and
+  wildlife-trusts, which names a cam by comparing several pages. Any other fetch map whose results are page bodies (a
   source's own `discover()`, or an index crawl in `_page_urls`) goes through
   `fetch.thread_imap` (an ordered stream with a bounded buffer), not `thread_map`,
   which holds every result until the last call finishes — a whole sitemap's pages at
   once, stacked across the sources building together. Maps with
   small results stay on `thread_map` (the docstrings say why).
   Add the instance to `active_sources` in `app._build_sources`, built with
-  `_source_fetcher(name)` — `impersonate=True` when the site's Cloudflare gate 403s
+  `_source_fetcher(name)` (and, on the base, `pages=_pages(name)`: a startup check
+  raises if a scraper has no page records) — `impersonate=True` when the site's Cloudflare gate 403s
   `requests` on its TLS/HTTP2 fingerprint (see the security model). Set `Candidate.predisc_key` so
   dedup can merge it (`yt:<id>` for YouTube, `hls:<normalised>` for direct m3u8, the
   site's own cam id where its URLs vary — `feratel:`, `viewsurf:`, `hdontap:`, in
@@ -238,7 +278,7 @@ The app is two phases, decoupled by the live catalogue (`app.LiveCatalogue`):
   "top N failing hosts" view ranks it below healthy sources' routine dead-cam probes —
   the worse the outage, the better it hides. The second seam is the liveness probe,
   which returns a **reason** (`models.NO_EXTRACTOR` / `RESOLVE_FAILED` /
-  `DEAD_MANIFEST` / `YT_OFFLINE`, optionally `":<detail>"`) that `filter_source`
+  `DEAD_MANIFEST` / `UNREACHABLE` / `YT_OFFLINE`, optionally `":<detail>"`) that `filter_source`
   counts. Log **hostnames** in aggregates; full URLs only via `serving.loggable()`,
   which keeps the query string at DEBUG only. At INFO it trims through
   `logging_redaction.trim_url`: the params that name a cam stay, on the site they
@@ -456,9 +496,10 @@ The app is two phases, decoupled by the live catalogue (`app.LiveCatalogue`):
   several cams), and re-fetching the page is what re-arms it. So serve-time must still
   re-resolve the page, its `Resolved.ttl_seconds` must stay under that lapse (60 → ~48s
   cached), and a discovery-time token is useless to the liveness phase minutes later —
-  which is why skyline's cam pages are deliberately fetched twice per refresh (once to
-  discover, once to resolve at liveness) and that cost is not a bug to optimise away.
-  Its daily interval is the lever on that load.
+  which is why liveness re-fetches every skyline cam page with its own HLS each
+  refresh, whatever the page cache spared discovery, and that cost is not a bug to
+  optimise away. The cache spares skyline's discovery fetches, not that one; its daily
+  interval is the real lever.
 - camscape aggregates from many providers. The cam list is the `webcam-sitemap*.xml`
   files named in `sitemap_index.xml`: they hold exactly the cams the category pages show
   as live, leaving out each page's "Gone quiet" box. The `/showing/` index is still
@@ -757,12 +798,19 @@ Rules that must survive refactors:
   and returns False so the caller carries on in memory (a value SQLite can't encode,
   such as a lone surrogate, counts as a SQLite error). A failed write marks the store
   `failing` (/health's `store`, which turns `healthy` false) until a write under the
-  same label commits, so one source's good saves can't hide another's failures; every
+  same key commits (a source's page writes and refresh save share its name), so one
+  source's good saves can't hide another's failures; every
   later write is still attempted, so it heals with no restart. `Store.read` opens a fresh
   `query_only` connection per call. `autocommit=True` everywhere, never `False` (it
   makes `BEGIN IMMEDIATE` impossible, no-ops `foreign_keys=ON` and pins read
   snapshots).
 - No transaction spans a network fetch: fetch, then write.
+- Page records commit as each page is taken, index rows when the index is read and
+  evictions after liveness, through a source's own `PageCache` handle (its rows only);
+  none of it reaches the playlist until that source's refresh is accepted. Its writes
+  are `quiet=True` and keyed by the source, as the refresh save is: a failing store
+  logs the first page write's error and then one count per refresh, not a WARNING per
+  page, and the source's next good refresh save clears its `failing`.
 - Playback never reads it: `/stream` reads `LiveCatalogue` and `ResolveCache` only.
   The merge runs before the save, so a save that fails or raises can't hold it back.
 - The schema is `store_migrations.MIGRATIONS`, append-only steps (step i is its i-th
@@ -902,10 +950,11 @@ by blocking `git commit` when the branch checked out where the commit runs (a wo
 included) is `main`, `master` or `next`.
 The hook script lives at `.claude/hooks/block-commit-to-main.sh`.
 
-`.claude/settings.json` also carries two **non-blocking** editing reminders: editing
+`.claude/settings.json` also carries three **non-blocking** editing reminders: editing
 `pyproject.toml` recalls the dependency-version rule (check latest, pin new,
 never auto-bump existing); editing a `src/webcam_aggregator/*.py` module recalls to
-add/update the matching `*_test.py`.
+add/update the matching `*_test.py`; editing a scraper in `sources/` recalls the
+`record_version` bump (see the page cache under *Add a source*).
 
 ## Conventional Commit Format
 

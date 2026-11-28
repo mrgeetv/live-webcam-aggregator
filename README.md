@@ -47,7 +47,8 @@ with how many cams are actually up and with `EXCLUDE_CATEGORIES`.
 - **Per-source refreshes** (periodic): each source refreshes on its own interval —
   hourly for cheap single-feed sources, daily for the big crawls (skyline, tomarigi),
   6 hours for the rest (override with `SOURCE_INTERVAL_HOURS`). A refresh crawls the
-  source and drops its dead streams; after each one the catalogue is re-merged from
+  source (fetching only the cam pages that are new or due) and drops its dead
+  streams; after each one the catalogue is re-merged from
   every source's latest cams (de-duplicated, mapped to a unified category) into a
   playlist of stable internal URLs. Up to `MAX_PARALLEL_SOURCES` refreshes run at
   once. The big crawls take minutes to tens of minutes, and that time is dominated by
@@ -249,6 +250,7 @@ All via environment variables (see `.env.example`):
 | `PROXY_YOUTUBE` | `false` | `false` redirects players straight to YouTube (lower latency, but playback stops when YouTube's ~6h stream token expires — reselect to resume; a player retrying a stream that failed gets a freshly resolved one). `true` proxies YouTube through the server so it keeps playing past that, at a small latency cost |
 | `PUBLIC_BASE_URL` | `http://localhost:8000` | Externally-reachable base for the emitted URLs |
 | `SCRAPE_WORKERS` | `min(16, cpu×4)` | Per-source concurrency for scraping + liveness during a refresh (refreshes also run concurrently). Lower it to reduce peak memory (at the cost of slower refreshes). A host that starts rate-limiting (429/503) is backed off adaptively per host, so the effective rate to that host can drop below what this implies |
+| `SOURCE_BUDGET` | (none) | Cap a page-scraping source's cam-page fetches per refresh: `name=pages,…`, e.g. `cxtvlive=120`, so a site that limits requests is crawled in slices (the rest of its pages serve from their records). An unknown name, a source that doesn't scrape pages, or a bad value logs a warning and that source keeps its default (uncapped) |
 | `SOURCE_INTERVAL_HOURS` | per source | Override sources' refresh intervals: `name=hours,…`, e.g. `skyline=48,explore=0.5` (names as in `/health`). An unknown name or bad value logs a warning and that source keeps its default |
 | `SEARCH_QUERY` | built-in webcam query | YouTube search terms (`\|`=OR, space=AND, `-`=exclude) |
 | `YOUTUBE_API_KEY` | (required) | YouTube Data API v3 key |
@@ -264,7 +266,11 @@ All via environment variables (see `.env.example`):
 ## Persistent data
 
 The app keeps a small SQLite store at `/data/webcam-aggregator.db`: each source's
-cams from its last refresh, the outcome of that refresh and when it ran. On a
+cams from its last refresh, the outcome of that refresh and when it ran, and for the
+sources that scrape cam pages, a record of what each page held. A page record serves
+for 3.5–7 days, so a refresh fetches only the pages that are new or due, and a page
+whose stored cam fails its liveness check (a lapsed token, a changed embed) is
+fetched afresh on the next refresh. On a
 restart it serves those at once, so players keep working and the `/stream/<id>`
 links they hold stay valid, and only the sources that are due refresh. A stored set
 older than twice its source's interval (or dated in the future, after a clock

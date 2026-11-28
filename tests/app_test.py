@@ -6,7 +6,7 @@ import signal
 import subprocess
 import sys
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, NoReturn
+from typing import TYPE_CHECKING, Any, NoReturn, override
 
 import googleapiclient.discovery
 import pytest
@@ -26,6 +26,8 @@ from webcam_aggregator.fetch import (
     _ImpersonatingSession,  # pyright: ignore[reportPrivateUsage]
 )
 from webcam_aggregator.models import Candidate
+from webcam_aggregator.sources.base import HtmlScraperSource
+from webcam_aggregator.store import Store
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterator
@@ -147,6 +149,37 @@ def test_liveness_check_fetch_verifies_hls() -> None:
     assert make_liveness_check(resolve, _upstream({}))(cand) == "dead-manifest"
     dash = _upstream({"https://cdn.x/p.m3u8": "<?xml?><MPD/>"})
     assert make_liveness_check(resolve, dash)(cand) == "dead-manifest"
+
+
+@pytest.mark.parametrize(
+    "outcome", ["timeout", "conn-error", "host-backoff", "http-503"]
+)
+def test_liveness_says_unreachable_when_the_manifest_never_answered(
+    outcome: str,
+) -> None:
+    def resolve(_id: str, _url: str) -> Resolved:
+        return Resolved(url="https://cdn.x/p.m3u8", stream_type="hls", ttl_seconds=None)
+
+    fetch = _upstream({"https://cdn.x/p.m3u8": (None, outcome)})
+    assert make_liveness_check(resolve, fetch)(_probe_candidate()) == "unreachable"
+
+
+def test_liveness_says_unreachable_when_the_resolver_never_got_an_answer() -> None:
+    class _TimingOut(Fetcher):
+        @override
+        def get_with_outcome(
+            self, url: str, timeout: float = 20.0
+        ) -> tuple[str | None, str]:
+            return None, "timeout"
+
+    get = _app._resolver_get(_TimingOut())  # pyright: ignore[reportPrivateUsage]
+
+    def resolve(_id: str, url: str) -> Resolved:
+        get(url)
+        raise AssertionError
+
+    check = make_liveness_check(resolve, _upstream({}))
+    assert check(_probe_candidate()) == "unreachable:resolver fetch failed: timeout"
 
 
 def test_liveness_rejects_an_empty_playlist() -> None:
@@ -343,6 +376,24 @@ def test_interval_overrides_apply_and_unknown_names_warn(
     assert "skyfine" not in intervals
     assert "SOURCE_INTERVAL_HOURS" in caplog.text
     assert "skyfine" in caplog.text
+
+
+def test_budget_overrides_apply_to_page_cached_sources_only(
+    caplog: pytest.LogCaptureFixture, tmp_path: Path
+) -> None:
+    budgets = {"skyline": 5, "explore": 3, "skyfine": 2}
+    with caplog.at_level(logging.WARNING, logger="webcam-aggregator"):
+        sources, _ = _app._build_sources(  # pyright: ignore[reportPrivateUsage]
+            None, HostPacer(), Store(tmp_path / "s.db"), budgets
+        )
+    by_name = {s.name: s for s in sources}
+    assert isinstance(by_name["skyline"], HtmlScraperSource)
+    assert by_name["skyline"].budget == 5
+    feratel = by_name["feratel"]
+    assert isinstance(feratel, HtmlScraperSource)
+    assert feratel.budget is None
+    assert "SOURCE_BUDGET" in caplog.text
+    assert "explore, skyfine" in caplog.text  # not page-cached, and unknown
 
 
 def test_last_hour_lines_carry_the_prefix(caplog: pytest.LogCaptureFixture) -> None:
