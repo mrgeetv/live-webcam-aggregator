@@ -774,7 +774,8 @@ Rules that must survive refactors:
   the app runs **storeless**: a throwaway temp-file DB, same code and pragmas,
   discarded at exit (`app.stop_on_sigterm` deletes it, since a killed process runs no
   finalisers, and each new storeless store sweeps up the directories of dead ones,
-  told apart by an `flock` the kernel drops with its process; not `:memory:`, which
+  told apart by an `flock` the kernel drops with its process, touching only real
+  directories it owns, since the temp dir may be shared; not `:memory:`, which
   WAL can't share across connections). Storeless turns `healthy` false. The
   reasons: SQLite below 3.51.3 (its WAL-reset corruption bug); a directory or file the
   process can't write (the WARNING prints `chown` with the process's real uid:gid,

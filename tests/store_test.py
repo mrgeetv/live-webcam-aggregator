@@ -416,6 +416,32 @@ def test_a_storeless_store_sweeps_up_after_a_killed_one(
         alive.close()
 
 
+_OPEN_STORELESS = """
+from webcam_aggregator import store
+store.open_storeless().close()
+"""
+
+
+def test_the_sweep_leaves_what_is_not_a_dead_store_alone(tmp_path: Path) -> None:
+    """Another local user can plant anything in a shared temp dir."""
+    fifo = tmp_path / "webcam-aggregator-fifo"
+    fifo.mkdir()
+    os.mkfifo(fifo / "in-use")  # opening it plainly would block for good
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    (elsewhere / "in-use").touch()
+    (tmp_path / "webcam-aggregator-link").symlink_to(elsewhere)
+    src = Path(store.__file__).parents[1]
+    env = {**os.environ, "TMPDIR": str(tmp_path), "PYTHONPATH": str(src)}
+
+    subprocess.run(  # noqa: S603 - our own interpreter and script
+        [sys.executable, "-c", _OPEN_STORELESS], env=env, check=True, timeout=30
+    )
+
+    assert (fifo / "in-use").exists()
+    assert (elsewhere / "in-use").exists()
+
+
 def test_a_read_only_mount_says_so_not_chown(
     tmp_path: Path, caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
 ) -> None:

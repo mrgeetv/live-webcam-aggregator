@@ -18,6 +18,7 @@ import logging
 import os
 import shutil
 import sqlite3
+import stat
 import tempfile
 import threading
 import time
@@ -267,15 +268,29 @@ class _Throwaway:
 
 
 def _sweep_storeless() -> None:
-    """Delete the temp directories of storeless stores whose process has died."""
+    """Delete the temp directories of storeless stores whose process has died.
+
+    The temp dir may be shared with other users, so only a real directory of our own
+    holding a regular `in-use` file is a candidate: no symlink is followed, and the
+    file is opened non-blocking, as a planted FIFO would otherwise hang startup.
+    """
     for d in Path(tempfile.gettempdir()).glob(f"{_STORELESS_PREFIX}*"):
         try:
-            with (d / _IN_USE).open("rb") as f:
-                fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                shutil.rmtree(d, ignore_errors=True)
-        # Locked: a live store. Missing: not one of ours, or still being created.
+            st = d.lstat()
+            if not stat.S_ISDIR(st.st_mode) or st.st_uid != os.getuid():
+                continue
+            fd = os.open(d / _IN_USE, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        # Missing: not one of ours, or still being created.
         except OSError:
             continue
+        try:
+            if stat.S_ISREG(os.fstat(fd).st_mode):
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                shutil.rmtree(d, ignore_errors=True)
+        except OSError:  # locked: a live store
+            pass
+        finally:
+            os.close(fd)
 
 
 def open_storeless() -> Store:
