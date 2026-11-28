@@ -714,12 +714,19 @@ The app is two phases, decoupled by the live catalogue (`app.LiveCatalogue`):
 
 - whatsupcams.com (~1450 Adriatic cams): Yoast `webcams-sitemap*.xml` → its `/en/` cam
   pages (the sitemaps list every cam again in six other languages, and the English set
-  holds every cam the others do; the JSON-LD `embedUrl`'s `/wgt/<id>/` is the cam id — the snapshot thumbnails also carry
-  ids but include the "nearby cams" strip's, so never anchor on those) → per-id
+  holds every cam the others do). A whatsupcams cam's page embeds
+  `services.whatsupcams.com/wgt/<id>` (the snapshot thumbnails also carry ids but
+  include the "nearby cams" strip's, so never anchor on those) → per-id
   `cdn-api/streams/<id>` JSON whose `hls.url` is a **stable, tokenless, open** m3u8
   (`DirectHls`, `hls:` key; no Referer/session anywhere — verified to the segment).
-  The cdn-0NN host varies per cam, so the API call is the only id→URL mapping. The
-  tempting `/cdn-api/streams/` list endpoint returns a random sample — unusable.
+  The cdn-0NN host varies per cam, so the API call is the only id→URL mapping; the
+  site's own player calls the same endpoint. A `404 No stream found` there is a retired
+  cam, its page left up (about 1 page in 8). The tempting `/cdn-api/streams/` list
+  endpoint returns a random sample — unusable. About a quarter of the pages carry
+  another provider's player instead (mostly YouTube, then direct m3u8, ipcamlive,
+  feratel): the standard ladder reads it from the player widget only (`_player`, up to
+  the next Elementor widget), since the description below can link a YouTube channel or
+  embed a promo that isn't the cam.
 - viewsurf.com (~1000 French cams): the sitemap is the index AND the category seam
   (`/univers/<slug>/vue/<id>-…`; a cam repeats once per univers → fetched once per id,
   its first listing's univers its category; unknown slugs log once and pass through
