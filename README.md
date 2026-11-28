@@ -51,7 +51,7 @@ with how many cams are actually up and with `EXCLUDE_CATEGORIES`.
   every source's latest cams (de-duplicated, mapped to a unified category) into a
   playlist of stable internal URLs. Up to `MAX_PARALLEL_SOURCES` refreshes run at
   once. The big crawls take minutes to tens of minutes, and that time is dominated by
-  *waiting*, not work: a site that rate-limits (429/503) is backed off per host. So it
+  *waiting*, not work: a site that rate-limits (429/503) or stops taking connections is backed off per host. So it
   depends on your egress IP far more than on your hardware, and it's why raising
   `SCRAPE_WORKERS` doesn't reliably speed it up. What each refresh found is kept in a
   small store under `/data`, so a restart serves the playlist at once (see

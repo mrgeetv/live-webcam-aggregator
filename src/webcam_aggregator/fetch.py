@@ -20,10 +20,11 @@ from urllib.parse import urlencode, urljoin, urlsplit
 import requests
 from curl_cffi import CurlError
 from curl_cffi import requests as curl_requests
-from curl_cffi.const import CurlOpt
+from curl_cffi.const import CurlECode, CurlOpt
 from curl_cffi.curl import CURL_WRITEFUNC_ERROR
 from requests.adapters import HTTPAdapter
 from requests.structures import CaseInsensitiveDict
+from urllib3.exceptions import NameResolutionError, NewConnectionError
 
 from webcam_aggregator.hosts import on_host
 
@@ -312,7 +313,8 @@ class _ImpersonatingSession:
     same code on both transports. The body is buffered up to `limit` bytes plus the
     chunk that crossed it; the transfer is then aborted and the caller's own byte-cap
     loop sees the overflow and refuses it. Two differences remain: `timeout` bounds
-    the whole transfer rather than each read, and the cookie jar is per thread.
+    the whole transfer rather than each read (a (connect, read) pair: connect, then
+    the two together), and the cookie jar is per thread.
     """
 
     _limit: int
@@ -465,11 +467,16 @@ def _as_requests_error(
     Timeout is checked first, as in `_classify`: curl_cffi's ConnectTimeout is both.
     """
     request = requests.Request(method, url)
-    if isinstance(exc, curl_requests.exceptions.ConnectTimeout):
-        return requests.ConnectTimeout(str(exc), request=request)
+    msg = str(exc)
+    # libcurl reports a connect timeout and a transfer timeout under one code (28);
+    # only its message says which phase timed out.
     if isinstance(exc, curl_requests.exceptions.Timeout):
-        return requests.Timeout(str(exc), request=request)
-    return requests.ConnectionError(str(exc), request=request)
+        if msg.startswith("Connection timed out"):
+            return requests.ConnectTimeout(msg, request=request)
+        return requests.Timeout(msg, request=request)
+    if exc.code == CurlECode.COULDNT_CONNECT:
+        return _ConnectRefused(msg, request=request)
+    return requests.ConnectionError(msg, request=request)
 
 
 class FetcherProtocol(Protocol):
@@ -595,10 +602,11 @@ class FetchStats:
 # --- reactive per-host pacing -------------------------------------------------
 # A catalogue build aims a whole thread pool at one host (a scraper's pages, and the
 # liveness resolver's second pass, all live on that source's domain), and a host that
-# starts shedding load (429/503) turns that into a burst of self-inflicted failures —
-# each a cam silently missing from the playlist. The pacer is the feedback loop:
-# invisible until a host actually sheds, then it spaces requests and gates retries
-# past the shedding window so they succeed instead of re-entering the burst.
+# starts shedding load (429/503, or dropping connects) turns that into a burst of
+# self-inflicted failures — each a cam silently missing from the playlist. The pacer
+# is the feedback loop: invisible until a host actually sheds, then it spaces
+# requests and gates retries past the shedding window so they succeed instead of
+# re-entering the burst.
 
 _PACE_INTERVAL = 0.125  # spacing after one strike (8 req/s), doubling per strike
 _PACE_INTERVAL_CAP = 4.0
@@ -612,10 +620,26 @@ _PACE_MAX_HOSTS = 1024  # host names come from scraped HTML — bound them
 _SHEDDING_STATUSES = (429, 503)  # the responses that mean "you, specifically: slower"
 _SHEDDING_OUTCOMES = tuple(f"http-{c}" for c in _SHEDDING_STATUSES)
 # A host that stops taking connections (dropped connects, refused ones) is shedding
-# too, just silently: those failures strike the pacer like a 429, so its breaker
-# trips instead of every worker waiting out the timeout per request. A read timeout
-# does not count: a host that hangs on one dead stream may still serve the rest.
-_SILENT = requests.ConnectionError  # ConnectTimeout included
+# too, just silently: a failed connect strikes the pacer like a 429, so its breaker
+# trips instead of every worker waiting out the timeout per request. Nothing else
+# counts: not a read timeout or a mid-body reset (one dead stream says nothing about
+# the host's others), not TLS, and not a name lookup, which our own DNS pin refuses
+# without a packet sent.
+
+
+class _ConnectRefused(requests.ConnectionError):
+    """curl_cffi's failed connect, which requests would report as NewConnectionError."""
+
+
+def _connect_failed(exc: requests.RequestException) -> bool:
+    if isinstance(exc, (requests.ConnectTimeout, _ConnectRefused)):
+        return True
+    reason = getattr(exc.args[0], "reason", None) if exc.args else None
+    return isinstance(reason, NewConnectionError) and not isinstance(
+        reason, NameResolutionError
+    )
+
+
 # Seconds to connect, separate from the read timeout: a dropped connect costs this,
 # not the whole timeout.
 CONNECT_TIMEOUT = 5.0
@@ -645,6 +669,7 @@ class _HostPace:
     quiet_since: float = 0.0  # decay anchor: quiet time accrues from here
     penalties: int = 0
     backoff_seconds: float = 0.0  # thread-seconds slept behind this host's gate
+    answered: bool = False  # a request succeeded since the last failed connect
 
 
 class HostPacer:
@@ -653,7 +678,7 @@ class HostPacer:
     Purely sleep-based: a waiting thread holds nothing, so an exception path cannot
     leak capacity and no deadlock is possible even though the pacer spans nested
     thread pools. A host that has never been penalised is a dict miss — zero
-    overhead and zero state until it answers 429/503.
+    overhead and zero state until it answers 429/503 or fails to connect.
 
     On a penalty the host gets a cooldown window (doubling per strike, capped) and
     subsequent requests are spaced (interval doubling per strike). A send slot is
@@ -773,17 +798,36 @@ class HostPacer:
                 s.backoff_seconds += wait
             self._sleep(wait)
 
-    def penalise(
-        self, host: str, gen: int, retry_after: float | None = None
-    ) -> tuple[int, float, bool]:
-        """Record a 429/503 from `host`.
+    def answered(self, host: str) -> None:
+        """Record that a request to `host` succeeded (a host we track only)."""
+        if host in self._hosts:
+            with self._lock:
+                s = self._hosts.get(host)
+                if s is not None:
+                    s.answered = True
 
-        Returns (strikes, window_seconds, escalated) for the caller to log OUTSIDE the
-        pacer's lock.
+    def penalise(
+        self,
+        host: str,
+        gen: int,
+        retry_after: float | None = None,
+        *,
+        silent: bool = False,
+    ) -> tuple[int, float, bool]:
+        """Record a 429/503 from `host`, or a failed connect (`silent`).
+
+        A failed connect counts only when nothing from the host succeeded since the
+        last one: a host failing some connects (one bad address of several, a stall)
+        still serves the rest, and slowing down never cures that, so it must not
+        climb the ladder to refusal. Returns (strikes, window_seconds, escalated)
+        for the caller to log OUTSIDE the pacer's lock.
         """
         with self._lock:
             now = self._clock()
             s = self._hosts.get(host)
+            if silent and s is not None and s.answered:
+                s.answered = False
+                return (s.strikes, 0.0, False)
             if s is None:
                 if len(self._hosts) >= _PACE_MAX_HOSTS:
                     self._prune(now)
@@ -981,7 +1025,7 @@ class Fetcher:
                 time.sleep(2**attempt)
             else:
                 time.sleep(self._delay)
-                self._stats.record(host, OK)
+                self._record_ok(host)
                 return body, OK
         self._stats.record(host, outcome)
         return None, outcome
@@ -1006,7 +1050,7 @@ class Fetcher:
                 raise _FetchError(reason, host=host)
             # Fresh per-call session pinned to the validated IP (thread-safe).
             with _PinDNS(host, ip):
-                with self._silence_strikes(host, gen):
+                with self._strike_failed_connect(host, gen):
                     resp = self._session.get(
                         current,
                         timeout=(CONNECT_TIMEOUT, timeout),
@@ -1024,7 +1068,7 @@ class Fetcher:
                 if resp.status_code >= HTTPStatus.BAD_REQUEST:
                     # Streamed response: close before raising, or the pooled
                     # connection is only returned by GC — a shedding episode would
-                    # leak one per failure against a pool of SCRAPE_WORKERS.
+                    # leak one per failure against a fixed-size pool.
                     resp.close()
                     self._penalise_if_shedding(resp, host, gen)
                 resp.raise_for_status()
@@ -1050,20 +1094,38 @@ class Fetcher:
             f"http-{resp.status_code}",
         )
 
+    def _record_ok(self, host: str) -> None:
+        self._stats.record(host, OK)
+        if self._pacer is not None:
+            self._pacer.answered(host)
+
     @contextlib.contextmanager
-    def _silence_strikes(self, host: str, gen: int) -> Generator[None]:
-        """Strike `host` when the request in this block gets no answer at all."""
+    def _strike_failed_connect(self, host: str, gen: int) -> Generator[None]:
+        """Strike `host` when the request in this block fails to connect."""
         try:
             yield
-        except _SILENT:
-            self._strike(host, gen, None, "no answer")
+        except requests.RequestException as exc:
+            if _connect_failed(exc):
+                self._strike(host, gen, None, "connect failed", silent=True)
             raise
 
-    def _strike(self, host: str, gen: int, retry_after: float | None, why: str) -> None:
+    def _strike(
+        self,
+        host: str,
+        gen: int,
+        retry_after: float | None,
+        why: str,
+        *,
+        silent: bool = False,
+    ) -> None:
         """Penalise `host` in the pacer, if any, and log outside its lock."""
         if self._pacer is None:
             return
-        strikes, window, escalated = self._pacer.penalise(host, gen, retry_after)
+        strikes, window, escalated = self._pacer.penalise(
+            host, gen, retry_after, silent=silent
+        )
+        if not window:
+            return  # a failed connect the host's answers since outweigh
         if escalated and strikes == _PACE_BREAK_AT:
             # == not >=: failing breaker probes sit at the cap (BREAK_AT + 1) and
             # would otherwise re-log this for the whole outage. Only the 7 -> 8
@@ -1160,7 +1222,7 @@ class Fetcher:
                 outcome = reason
                 break
             try:
-                with _PinDNS(host, ip), self._silence_strikes(host, gen):
+                with _PinDNS(host, ip), self._strike_failed_connect(host, gen):
                     resp = self._session.post(
                         url,
                         data=body,
@@ -1176,7 +1238,7 @@ class Fetcher:
                         self._penalise_if_shedding(resp, host, gen)
                     resp.raise_for_status()
                     raw = _read_capped(resp, MAX_BYTES, host)
-                    self._stats.record(host, OK)
+                    self._record_ok(host)
                     # Politeness delay after the body, like get(): sleeping
                     # mid-response would hold the connection through the sleep.
                     time.sleep(self._delay)
