@@ -922,6 +922,42 @@ def test_soft_block_returning_200_is_still_flagged(
     assert "11 fetched ok but extracted 0 URLs" in caplog.text
 
 
+def test_an_empty_source_with_some_fetches_ok_still_names_its_failures(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    with caplog.at_level(logging.INFO, logger="webcam-aggregator.catalogue"):
+        _build(
+            [_Src("cxtvlive", [])],
+            drop_reason_for=_always_alive,
+            youtube_live=_no_yt_live,
+            history={},
+            fetch_stats=_stats(
+                {"cxtvlive": {"www.cxtvlive.com": {"ok": 2, "http-403": 42}}}
+            ),
+        )
+    assert (
+        "cxtvlive: 0 kept / 0 discovered — 44 fetched, 42 failed: "
+        "42x http-403 www.cxtvlive.com; the 2 ok extracted 0 URLs"
+    ) in caplog.text
+
+
+def test_a_source_whose_every_fetch_timed_out_says_it_got_no_connection(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    with caplog.at_level(logging.WARNING, logger="webcam-aggregator.catalogue"):
+        _build(
+            [_Src("camscape", [])],
+            drop_reason_for=_always_alive,
+            youtube_live=_no_yt_live,
+            history={},
+            fetch_stats=_stats({"camscape": {"www.camscape.com": {"timeout": 2}}}),
+        )
+    assert (
+        "camscape: 0 kept / 0 discovered — 2 fetched, 0 ok (2x timeout "
+        "www.camscape.com): no connection (an IP block, or the site down?)"
+    ) in caplog.text
+
+
 def test_healthy_source_logs_no_warning(caplog: pytest.LogCaptureFixture) -> None:
     with caplog.at_level(logging.INFO, logger="webcam-aggregator.catalogue"):
         _build(
@@ -1492,9 +1528,25 @@ def test_a_set_older_than_twice_its_interval_is_dropped(
         s2 = _restart(db, srcs, clock, merges=merges, intervals=intervals)
     assert {e.source for e in merges[-1]} == {"skyline"}
     assert s2.history["explore"].last_refresh_at is None  # starts as new
-    assert "loaded skyline; over age, so starting as new: explore" in caplog.text
+    assert (
+        "loaded skyline (due in 21.0h); over age, so starting as new: explore"
+    ) in caplog.text
     assert s2.tick() == ["explore"]
     _finish_all(s2, ["explore"])
+
+
+def test_a_restored_source_past_its_interval_says_it_is_due_now(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    db, clock = tmp_path / "s.db", _Clock()
+    srcs: list[Source] = [_Src("explore", _cams("explore", 1))]
+    s = _restart(db, srcs, clock, intervals={"explore": 1})
+    _finish_all(s, s.tick())
+
+    clock.advance(1.5)
+    with caplog.at_level(logging.INFO, logger="webcam-aggregator.catalogue"):
+        _restart(db, srcs, clock, intervals={"explore": 1})
+    assert "store: loaded explore (due now)" in caplog.text
 
 
 def test_a_restart_mid_outage_still_needs_two_bad_refreshes(tmp_path: Path) -> None:
@@ -1635,7 +1687,7 @@ def test_a_first_start_says_the_store_held_nothing(
 ) -> None:
     with caplog.at_level(logging.INFO, logger="webcam-aggregator.catalogue"):
         _scheduler([_Src("explore", [])])
-    assert "store: loaded none; over age, so starting as new: none" in caplog.text
+    assert "store: nothing stored yet" in caplog.text
 
 
 def test_a_store_that_cannot_save_neither_stops_the_merge_nor_the_retries(

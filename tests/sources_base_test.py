@@ -1091,7 +1091,7 @@ def test_a_refresh_stops_fetching_when_most_fetches_are_refused(
 
     assert len(_refresh(src)) == 100  # untried pages keep their records
     assert len(site.fetched) < 30
-    assert "stopped fetching" in caplog.text
+    assert f"last 20 refused ({len(site.fetched)}x http-403; blocked?)" in (caplog.text)
 
 
 def test_gone_pages_never_stop_a_refresh(

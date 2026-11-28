@@ -14,7 +14,7 @@ from urllib.parse import urlsplit
 
 from webcam_aggregator.categories import category_from_title, map_category
 from webcam_aggregator.dedup import dedupe
-from webcam_aggregator.fetch import OK, thread_map
+from webcam_aggregator.fetch import CONN_ERROR, OK, TIMEOUT, thread_map
 from webcam_aggregator.models import (
     DEAD_MANIFEST,
     NO_EXTRACTOR,
@@ -117,6 +117,10 @@ def top_counts(counts: dict[str, int], n: int) -> str:
     return ", ".join(f"{v}x {k}" for k, v in ranked)
 
 
+# Outcomes where the site never answered at all: no status, no refusal.
+_NO_CONNECTION = frozenset({TIMEOUT, CONN_ERROR})
+
+
 def failure_counts(fetches: dict[str, dict[str, int]]) -> dict[str, int]:
     """Flatten {host: {outcome: n}} to {"<outcome> <host>": n}, OK excluded.
 
@@ -171,22 +175,33 @@ def _log_source_outcome(
     failures = failure_counts(fetches)
     if discovered == 0 and total:
         if ok_n == 0:
+            # One vantage point can't tell a dropped IP from a site that is down.
+            silent = all(
+                o in _NO_CONNECTION for per in fetches.values() for o in per if per[o]
+            )
             log.warning(
-                "%s: 0 kept / 0 discovered — %d fetched, 0 ok (%s)",
+                "%s: 0 kept / 0 discovered — %d fetched, 0 ok (%s)%s",
                 name,
                 total,
                 top_counts(failures, 5),
+                ": no connection (an IP block, or the site down?)" if silent else "",
             )
             return True
         # Fetches SUCCEEDED and we still extracted nothing. A failure counter cannot
         # see this: a Cloudflare/consent interstitial is an HTTP 200, so "0 failed" is
         # true and utterly misleading. It is also exactly what a site redesign looks
         # like, so this one line covers both.
+        answered = (
+            f"{total} fetched, {total - ok_n} failed: {top_counts(failures, 3)}; "
+            f"the {ok_n} ok"
+            if failures
+            else f"{ok_n} fetched ok but"
+        )
         log.warning(
-            "%s: 0 kept / 0 discovered — %d fetched ok but extracted 0 URLs "
+            "%s: 0 kept / 0 discovered — %s extracted 0 URLs "
             "(site layout changed, or a soft block returning 200?)",
             name,
-            ok_n,
+            answered,
         )
         return True
     parts: list[str] = []
@@ -587,11 +602,18 @@ class Scheduler:
                     Candidate(title, angle, category, name, page, target, key, rank)
                 )
         self.history.update(restored)
-        log.info(
-            "store: loaded %s; over age, so starting as new: %s",
-            ", ".join(s.name for s in self._sources if s.name in restored) or "none",
-            ", ".join(s.name for s in self._sources if s.name in stale) or "none",
+        loaded = ", ".join(
+            f"{s.name} ({self._due_in(s.name, now)})"
+            for s in self._sources
+            if s.name in restored
         )
+        aged = ", ".join(s.name for s in self._sources if s.name in stale)
+        parts: list[str] = []
+        if loaded:
+            parts.append(f"loaded {loaded}")
+        if aged:
+            parts.append(f"over age, so starting as new: {aged}")
+        log.info("store: %s", "; ".join(parts) or "nothing stored yet")
         return bool(restored)
 
     def _save(self, name: str, h: Hist, f: _Finished) -> None:
@@ -650,6 +672,10 @@ class Scheduler:
             )
 
         self._store.write(f"{name}'s refresh", write, key=name)
+
+    def _due_in(self, name: str, now: float) -> str:
+        wait = self._due_at(name) - now
+        return "due now" if wait <= 0 else f"due in {wait / 3600:.1f}h"
 
     def _due_at(self, name: str) -> float:
         last = self.history[name].last_refresh_at
