@@ -8,9 +8,12 @@ from webcam_aggregator.sources.windy import WindySource
 from webcam_aggregator.store import Store
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
     from pathlib import Path
 
     import pytest
+
+    from webcam_aggregator.store import Tx
 
 _NEARBY = re.compile(r"nearby=(-?[\d.]+),(-?[\d.]+).*offset=(\d+)")
 _STREAM = re.compile(r"/webcams/stream/(\d+)$")
@@ -144,13 +147,39 @@ def test_windy_restart_reuses_the_stored_index_and_records(tmp_path: Path) -> No
     assert fetch.stream_fetches == []
 
 
-def test_windy_holds_a_scan_the_store_cant_save_until_it_is_due(
-    tmp_path: Path, caplog: pytest.LogCaptureFixture
-) -> None:
-    # a lone surrogate is valid JSON but no SQLite text, so the listing write fails
-    unsavable = [*_CAMS[:2], {**_CAMS[2], "title": "Quiet \ud83d"}]
+def test_windy_saves_a_listed_title_holding_a_lone_surrogate(tmp_path: Path) -> None:
+    # valid JSON, but no UTF-8: the title is stored with a replacement character
+    odd = [{**_CAMS[0], "title": "Bergisel \ud83d"}, *_CAMS[1:]]
     db, clock = tmp_path / "s.db", _Clock()
-    fetch = _FakeFetch(unsavable)
+    _targets(_windy(_FakeFetch(odd), db, clock))
+
+    clock.now += _DAY
+    fetch = _FakeFetch(odd)
+    titles = {c.target_url: c.title for c in _windy(fetch, db, clock).discover()}
+    assert fetch.list_fetches == 0
+    assert titles[_FERATEL] == "Bergisel \ufffd — Innsbruck, Austria"
+
+
+def test_windy_holds_a_scan_the_store_cant_save_until_it_is_due(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    write = Store.write
+
+    def full_disk(
+        self: Store,
+        label: str,
+        fn: Callable[[Tx], None],
+        *,
+        key: str | None = None,
+        quiet: bool = False,
+    ) -> bool:
+        if "page listing" in label:
+            return False
+        return write(self, label, fn, key=key, quiet=quiet)
+
+    monkeypatch.setattr(Store, "write", full_disk)
+    db, clock = tmp_path / "s.db", _Clock()
+    fetch = _FakeFetch()
     src = _windy(fetch, db, clock)
     caplog.set_level(logging.INFO)
     _targets(src)

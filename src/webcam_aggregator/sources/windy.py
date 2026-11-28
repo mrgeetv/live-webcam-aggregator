@@ -13,6 +13,7 @@ from typing import TYPE_CHECKING, override
 from webcam_aggregator.fetch import thread_imap
 from webcam_aggregator.sources.base import (
     HtmlScraperSource,
+    decode_entities,
     extract_candidates,
     with_location_parts,
 )
@@ -106,7 +107,7 @@ def _titles(cams: list[dict[str, object]]) -> dict[str, str]:
         loc = c.get("location")
         loc = loc if isinstance(loc, dict) else {}
         out[_STREAM.format(id=cid)] = with_location_parts(
-            str(c.get("title") or ""),
+            decode_entities(str(c.get("title") or "")),
             [str(loc.get("country") or ""), str(loc.get("city") or "")],
         )
     return out

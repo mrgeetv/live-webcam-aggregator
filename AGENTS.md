@@ -213,6 +213,8 @@ The app is two phases, decoupled by the live catalogue (`app.LiveCatalogue`):
   a source passed straight through (Data API snippets, JSON feeds). It decodes only
   numeric references and exact `name;` entities, so a second pass leaves clean text
   like `Hot&notcold` alone (`html.unescape` stays for URLs read out of attributes).
+  It also turns a lone surrogate (a JSON feed's `\ud800` escape) into U+FFFD, which
+  neither the playlist's UTF-8 nor SQLite can encode.
   Add the site to the README *Sources* table and the module to DEVELOPMENT's
   project-structure tree in the same change.
 - **Add an extractor** — implement the `Extractor` protocol (`extractors/base.py`):
