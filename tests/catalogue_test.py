@@ -1669,17 +1669,30 @@ def test_a_set_stamped_in_the_future_is_dropped(tmp_path: Path) -> None:
     _finish_all(s2, ["explore"])
 
 
-def test_a_title_sqlite_cannot_take_fails_the_save_not_the_merge(
+def test_a_value_sqlite_cannot_take_fails_the_save_not_the_merge(
     tmp_path: Path,
 ) -> None:
-    # A lone surrogate (a JSON feed's "\ud800") can't be encoded for SQLite.
-    cam = _make_candidate(source="explore", title="cam \ud800")
+    # A lone surrogate can't be encoded for SQLite.
+    cam = _make_candidate(source="explore", target="https://example.com/\ud800.m3u8")
     merges: list[list[CatalogueEntry]] = []
     db = store.Store(tmp_path / "s.db")
     s = _scheduler([_Src("explore", [cam])], merges=merges, db=db)
     _finish_all(s, s.tick())
     assert len(merges[-1]) == 1
     assert db.status == "failing"
+
+
+def test_a_title_with_a_lone_surrogate_is_served_and_saved_with_a_replacement(
+    tmp_path: Path,
+) -> None:
+    # a JSON feed's "\ud800" escape decodes to one; UTF-8 can't encode it
+    cam = _make_candidate(source="explore", title="cam \ud800")
+    merges: list[list[CatalogueEntry]] = []
+    db = store.Store(tmp_path / "s.db")
+    s = _scheduler([_Src("explore", [cam])], merges=merges, db=db)
+    _finish_all(s, s.tick())
+    assert [e.title for e in merges[-1]] == ["cam \ufffd"]
+    assert db.status == "ok"
 
 
 def test_a_first_start_says_the_store_held_nothing(

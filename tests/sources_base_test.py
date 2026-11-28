@@ -118,6 +118,10 @@ def test_decode_entities_decodes_character_references() -> None:
     )
 
 
+def test_decode_entities_replaces_a_lone_surrogate() -> None:
+    assert decode_entities("Beach \ud83d \U0001f30a") == "Beach \ufffd \U0001f30a"
+
+
 def test_decode_entities_leaves_already_decoded_text_alone() -> None:
     # Text may be decoded twice (a source, then the build). A bare `&` is just an
     # ampersand, even when the letters after it spell a legacy entity name HTML

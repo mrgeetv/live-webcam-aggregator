@@ -175,6 +175,7 @@ def predisc_key(target: str) -> str | None:
 # "Hot¬cold". The cost of decoding twice: a name whose real text is entity syntax
 # (`&amp;`) shows its decoded form, which a cam name all but never is.
 _CHAR_REF = re.compile(r"&(?:#[0-9]+|#[xX][0-9a-fA-F]+|[A-Za-z][A-Za-z0-9]*);")
+_LONE_SURROGATE = re.compile("[\ud800-\udfff]")
 
 
 def _decode_ref(m: re.Match[str]) -> str:
@@ -185,8 +186,12 @@ def _decode_ref(m: re.Match[str]) -> str:
 
 
 def decode_entities(text: str) -> str:
-    """`text` with its HTML character references decoded; see _CHAR_REF."""
-    return _CHAR_REF.sub(_decode_ref, text)
+    """`text` with its HTML character references decoded; see _CHAR_REF.
+
+    A lone surrogate (what a JSON surrogate escape on its own decodes to) becomes
+    U+FFFD, since neither the playlist's UTF-8 nor SQLite can encode it.
+    """
+    return _LONE_SURROGATE.sub("\ufffd", _CHAR_REF.sub(_decode_ref, text))
 
 
 def _norm(s: str) -> str:
