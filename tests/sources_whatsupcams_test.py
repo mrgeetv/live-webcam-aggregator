@@ -1,6 +1,14 @@
-import json
+from __future__ import annotations
 
+import json
+from typing import TYPE_CHECKING, override
+
+from webcam_aggregator.sources.page_cache import PageCache
 from webcam_aggregator.sources.whatsupcams import WhatsupcamsSource
+from webcam_aggregator.store import Store
+
+if TYPE_CHECKING:
+    from pathlib import Path
 
 _SITE = "https://www.whatsupcams.com"
 
@@ -122,3 +130,40 @@ def test_whatsupcams_survives_all_fetches_failing() -> None:
             return None
 
     assert list(WhatsupcamsSource(_Dead()).discover()) == []
+
+
+class _DatedFetch(_FakeFetch):
+    """whatsupcams with a `<lastmod>` on each cam page, noting what it fetches."""
+
+    lastmod: str
+    fetched: list[str]
+
+    def __init__(self) -> None:
+        self.lastmod = "2026-11-01"
+        self.fetched = []
+
+    @override
+    def get(self, url: str, _timeout: float = 20.0) -> str | None:
+        if url == "https://www.whatsupcams.com/en/webcams-sitemap.xml":
+            return (
+                f"<urlset><url><loc>{_ZOO}</loc><lastmod>2026-11-01</lastmod></url>"
+                f"<url><loc>{_PODSTRANA}</loc><lastmod>{self.lastmod}</lastmod>"
+                "</url></urlset>"
+            )
+        if url.endswith("webcams-sitemap2.xml"):
+            return "<urlset></urlset>"
+        if not url.endswith("sitemap_index.xml"):
+            self.fetched.append(url)
+        return super().get(url)
+
+
+def test_a_page_whose_lastmod_moves_on_is_fetched_again(tmp_path: Path) -> None:
+    site = _DatedFetch()
+    pages = PageCache(Store(tmp_path / "s.db"), "whatsupcams", clock=lambda: 1.8e9)
+    src = WhatsupcamsSource(site, pages=pages)
+    first = sorted(c.target_url for c in src.discover())
+    site.fetched.clear()
+    site.lastmod = "2027-12-01"
+
+    assert sorted(c.target_url for c in src.discover()) == first
+    assert site.fetched == [_PODSTRANA, f"{_API}hr_podstrana01"]

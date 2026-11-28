@@ -13,7 +13,9 @@ from webcam_aggregator.models import Candidate
 from webcam_aggregator.sources.base import (
     HtmlScraperSource,
     decode_entities,
+    newest,
     predisc_key,
+    sitemap_lastmods,
     with_location_parts,
 )
 
@@ -51,24 +53,24 @@ class WhatsupcamsSource(HtmlScraperSource[str]):
     interval_hours: float = 6
 
     @override
-    def _page_urls(self) -> list[str]:
+    def _page_urls(self) -> dict[str, int | None]:
         idx = self._fetch.get(_SITEMAP_INDEX) or ""
         maps = [
             u
             for u in _LOC.findall(idx)
             if on_host(u, "whatsupcams.com") and _CAM_SITEMAP.search(urlsplit(u).path)
         ]
-        pages: set[str] = set()
+        pages: dict[str, int | None] = {}
         for sm in thread_imap(self._fetch.get, maps):
-            for loc in _LOC.findall(sm or ""):
+            for loc, lastmod in sitemap_lastmods(sm or "").items():
                 # cam pages sit at /en/webcams/<country>/<region>/<town>/<slug>/;
                 # the sitemap also lists the bare /en/webcams/ archive page. Anchor to
                 # our own host too: a tampered sitemap must not steer the build-time
                 # fetcher at arbitrary third-party hosts.
                 depth = len(urlsplit(loc).path.strip("/").split("/"))
                 if on_host(loc, "whatsupcams.com") and depth >= _CAM_PAGE_DEPTH:
-                    pages.add(loc)
-        return sorted(pages)
+                    pages[loc] = newest(pages.get(loc), lastmod)
+        return dict(sorted(pages.items()))
 
     @override
     def _page_meta(self, html: str, url: str) -> tuple[str | None, str]:

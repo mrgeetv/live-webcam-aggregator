@@ -1,9 +1,13 @@
+import contextlib
 import threading
 from functools import partial
 from typing import TYPE_CHECKING, override
 
+import pytest
+
 from webcam_aggregator import fetch as fetch_mod
-from webcam_aggregator.sources import base
+from webcam_aggregator.models import Candidate
+from webcam_aggregator.sources import base, page_cache
 from webcam_aggregator.sources.base import (
     HtmlScraperSource,
     decode_entities,
@@ -12,13 +16,14 @@ from webcam_aggregator.sources.base import (
     with_location,
     with_location_parts,
 )
+from webcam_aggregator.sources.page_cache import PageCache
+from webcam_aggregator.store import Store
 
 if TYPE_CHECKING:
     from collections.abc import Iterable
+    from pathlib import Path
 
-    import pytest
-
-    from webcam_aggregator.models import Candidate
+    from webcam_aggregator.fetch import FetcherProtocol
 
 
 class _FakeFetch:
@@ -33,14 +38,20 @@ class _FakeFetch:
 
 class _StubSource(HtmlScraperSource[str]):
     name: str = "stub"
-    _urls: list[str]
+    _urls: list[str] | dict[str, int | None]
 
-    def __init__(self, fetch: _FakeFetch, urls: list[str]) -> None:
-        super().__init__(fetch)
+    def __init__(
+        self,
+        fetch: FetcherProtocol,
+        urls: list[str] | dict[str, int | None],
+        *,
+        pages: PageCache | None = None,
+    ) -> None:
+        super().__init__(fetch, pages=pages)
         self._urls = urls
 
     @override
-    def _page_urls(self) -> list[str]:
+    def _page_urls(self) -> list[str] | dict[str, int | None]:
         return self._urls
 
     @override
@@ -450,7 +461,9 @@ def test_html_scraper_base_runs_second_hops_concurrently(
     """A page's extra hop runs in the crawl's workers, not one page at a time."""
     # Two workers whatever SCRAPE_WORKERS the environment sets: with one, the two
     # hops can't meet at the barrier however the base runs them.
-    monkeypatch.setattr(base, "thread_imap", partial(fetch_mod.thread_imap, workers=2))
+    monkeypatch.setattr(
+        page_cache, "thread_imap", partial(fetch_mod.thread_imap, workers=2)
+    )
     urls = ["https://s/a", "https://s/b"]
     embed = '<iframe src="https://www.youtube.com/embed/{}"></iframe>'
     fetch = _FakeFetch({u: embed.format(u[-1] * 11) for u in urls})
@@ -494,3 +507,428 @@ def test_a_cam_id_key_never_takes_part_of_an_id() -> None:
     assert not (predisc_key("https://hdontap.com/stream/2696x9/") or "").startswith(
         "hdontap:"
     )
+
+
+# --- The discovery cache -------------------------------------------------------------
+
+_DAY = 86400.0
+
+
+class _Site:
+    """A fake site: page bodies, outcomes forced per URL, and the URLs fetched."""
+
+    bodies: dict[str, str]
+    outcomes: dict[str, str]
+    fetched: list[str]
+    _lock: threading.Lock
+
+    def __init__(self, bodies: dict[str, str]) -> None:
+        self.bodies = bodies
+        self.outcomes = {}
+        self.fetched = []
+        self._lock = threading.Lock()
+
+    def get(self, url: str, timeout: float = 20.0, /) -> str | None:
+        return self.get_with_outcome(url, timeout)[0]
+
+    def get_with_outcome(
+        self, url: str, _timeout: float = 20.0
+    ) -> tuple[str | None, str]:
+        with self._lock:
+            self.fetched.append(url)
+        outcome = self.outcomes.get(url)
+        if outcome is not None:
+            return None, outcome
+        if url not in self.bodies:
+            return None, "http-404"
+        return self.bodies[url], fetch_mod.OK
+
+
+def _yt(n: int) -> str:
+    return f'<iframe src="https://www.youtube.com/embed/{n:011d}"></iframe>'
+
+
+def _target(n: int) -> str:
+    return f"https://www.youtube.com/watch?v={n:011d}"
+
+
+class _Clock:
+    now: float
+
+    def __init__(self, now: float = 1_000_000.0) -> None:
+        self.now = now
+
+    def __call__(self) -> float:
+        return self.now
+
+
+def _cached(
+    site: _Site,
+    urls: list[str] | dict[str, int | None],
+    db: Path,
+    clock: _Clock,
+    *,
+    jitter: float = 1.0,
+) -> _StubSource:
+    """Return a stub source on the page cache, its store opened afresh (a restart)."""
+    pages = PageCache(Store(db), "stub", clock=clock, rng=lambda: jitter)
+    return _StubSource(site, urls, pages=pages)
+
+
+def _refresh(src: _StubSource) -> list[str]:
+    return [c.target_url for c in src.discover()]
+
+
+def test_a_restart_refetches_only_new_pages(tmp_path: Path) -> None:
+    db, clock = tmp_path / "s.db", _Clock()
+    site = _Site({"https://s/a": _yt(1), "https://s/b": _yt(2)})
+    assert _refresh(_cached(site, ["https://s/a", "https://s/b"], db, clock)) == [
+        _target(1),
+        _target(2),
+    ]
+    site.fetched.clear()
+    site.bodies["https://s/c"] = _yt(3)
+
+    src = _cached(site, ["https://s/a", "https://s/b", "https://s/c"], db, clock)
+    cams = list(src.discover())
+
+    assert site.fetched == ["https://s/c"]
+    assert [(c.title, c.category, c.target_url, c.predisc_key) for c in cams] == [
+        ("Page Title [Beaches]", "Beaches", _target(n), f"yt:{n:011d}")
+        for n in (1, 2, 3)
+    ]
+    assert [c.source_page_url for c in cams] == [
+        "https://s/a",
+        "https://s/b",
+        "https://s/c",
+    ]
+
+
+def _pages(n: int) -> dict[str, str]:
+    return {f"https://s/{i}": _yt(i) for i in range(n)}
+
+
+@pytest.mark.parametrize(("jitter", "days"), [(0.0, 3.5), (1.0, 7.0)])
+def test_a_record_serves_until_its_jittered_max_age(
+    tmp_path: Path, jitter: float, days: float
+) -> None:
+    clock, site = _Clock(), _Site(_pages(1))
+    src = _cached(site, list(site.bodies), tmp_path / "s.db", clock, jitter=jitter)
+    _refresh(src)
+    site.fetched.clear()
+
+    clock.now += (days - 0.1) * _DAY
+    assert _refresh(src) == [_target(0)]
+    assert site.fetched == []
+
+    clock.now += 0.2 * _DAY
+    assert _refresh(src) == [_target(0)]
+    assert site.fetched == ["https://s/0"]
+
+
+def test_the_budget_takes_new_pages_then_the_longest_due(tmp_path: Path) -> None:
+    db, clock, site = tmp_path / "s.db", _Clock(), _Site(_pages(4))
+    a, b, c, d = list(site.bodies)
+    _refresh(_cached(site, [a], db, clock))
+    clock.now += _DAY
+    _refresh(_cached(site, [a, b], db, clock))
+    site.fetched.clear()
+    clock.now += 30 * _DAY  # both a and b are due, a the longer
+    src = _cached(site, [a, b, c, d], db, clock)
+    src.budget = 3
+
+    assert _refresh(src) == [_target(i) for i in range(4)]  # b from its record
+    assert sorted(site.fetched) == [a, c, d]
+
+
+def test_a_newer_lastmod_refetches_a_page_before_it_is_due(tmp_path: Path) -> None:
+    db, clock, site = tmp_path / "s.db", _Clock(), _Site(_pages(2))
+    a, b = list(site.bodies)
+    stamp = int(clock.now)
+    _refresh(_cached(site, {a: stamp, b: stamp}, db, clock))
+    site.fetched.clear()
+    clock.now += _DAY
+
+    _refresh(_cached(site, {a: stamp + 10, b: stamp - 10}, db, clock))
+
+    assert site.fetched == [a]
+
+
+def test_liveness_evicts_a_reused_record_holding_a_dead_target(tmp_path: Path) -> None:
+    db, clock, site = tmp_path / "s.db", _Clock(), _Site(_pages(2))
+    a, b = list(site.bodies)
+    src = _cached(site, [a, b], db, clock)
+    _refresh(src)
+    src.evict({_target(1)})  # fetched this refresh: its record stands
+    site.fetched.clear()
+    _refresh(src)
+    assert site.fetched == []
+    src.evict({_target(0)})  # reused this refresh: evicted
+    site.bodies[a] = _yt(9)
+
+    assert _refresh(_cached(site, [a, b], db, clock)) == [_target(9), _target(1)]
+    assert site.fetched == [a]
+
+
+def test_a_failed_fetch_keeps_its_record_and_is_retried(tmp_path: Path) -> None:
+    db, clock, site = tmp_path / "s.db", _Clock(), _Site(_pages(1))
+    a = "https://s/0"
+    src = _cached(site, [a], db, clock)
+    _refresh(src)
+    clock.now += 8 * _DAY
+    site.outcomes[a] = "timeout"
+
+    for _ in range(2):
+        site.fetched.clear()
+        assert _refresh(src) == [_target(0)]  # the old record's cam still ships
+        assert site.fetched == [a]
+    site.fetched.clear()
+    assert _refresh(src) == [_target(0)]  # third failure in a row
+    assert site.fetched == [a]
+
+    site.fetched.clear()
+    clock.now += 6.9 * _DAY  # it now waits a full max age
+    _refresh(src)
+    assert site.fetched == []
+    clock.now += 0.2 * _DAY
+    _refresh(src)
+    assert site.fetched == [a]
+
+
+def test_a_failed_page_is_retried_first(tmp_path: Path) -> None:
+    db, clock, site = tmp_path / "s.db", _Clock(), _Site(_pages(3))
+    a, b, new = list(site.bodies)
+    _refresh(_cached(site, [a, b], db, clock))
+    clock.now += 8 * _DAY
+    site.outcomes[b] = "http-503"
+    _refresh(_cached(site, [a, b], db, clock))
+    del site.outcomes[b]
+    site.fetched.clear()
+    src = _cached(site, [a, b, new], db, clock)  # a is due, new has no record
+    src.budget = 1
+
+    _refresh(src)
+
+    assert site.fetched == [b]
+
+
+class _HopSource(_StubSource):
+    """Each page has its own embed plus one stream an extra fetch away (camscape's)."""
+
+    @override
+    def _candidates(self, html: str, url: str) -> Iterable[Candidate]:
+        yield from extract_candidates(html, page_url=url, source=self.name)
+        hop = self._fetch.get(url.replace("https://s/", "https://hop/"))
+        if hop:
+            yield Candidate("", "hop", None, self.name, url, hop, None)
+
+
+def test_a_hop_that_fails_counts_against_its_page(tmp_path: Path) -> None:
+    db, clock, site = tmp_path / "s.db", _Clock(), _Site(_pages(1))
+    a = "https://s/0"
+    src = _HopSource(site, [a], pages=PageCache(Store(db), "stub", clock=clock))
+    site.bodies["https://hop/0"] = "https://cdn/0.m3u8"
+    assert _refresh(src) == [_target(0), "https://cdn/0.m3u8"]
+    clock.now += 8 * _DAY
+    site.outcomes["https://hop/0"] = "conn-error"
+
+    assert _refresh(src) == [_target(0), "https://cdn/0.m3u8"]  # the old record
+
+
+def test_a_hop_that_is_gone_leaves_its_page_with_the_rest(tmp_path: Path) -> None:
+    db, clock, site = tmp_path / "s.db", _Clock(), _Site(_pages(1))
+    src = _HopSource(
+        site, ["https://s/0"], pages=PageCache(Store(db), "stub", clock=clock)
+    )
+
+    assert _refresh(src) == [_target(0)]  # https://hop/0 answers 404
+    site.fetched.clear()
+    assert _refresh(src) == [_target(0)]
+    assert site.fetched == []  # recorded, not retried as a failure
+
+
+def test_a_new_page_failing_three_times_keeps_what_it_found(tmp_path: Path) -> None:
+    db, clock, site = tmp_path / "s.db", _Clock(), _Site(_pages(1))
+    src = _HopSource(
+        site, ["https://s/0"], pages=PageCache(Store(db), "stub", clock=clock)
+    )
+    site.outcomes["https://hop/0"] = "timeout"
+
+    for _ in range(3):
+        assert _refresh(src) == [_target(0)]
+    site.fetched.clear()
+    assert _refresh(src) == [_target(0)]  # now a record, waiting out a max age
+    assert site.fetched == []
+
+
+@pytest.mark.parametrize("status", ["http-404", "http-410"])
+def test_a_gone_page_writes_an_empty_record_at_once(
+    tmp_path: Path, status: str
+) -> None:
+    db, clock, site = tmp_path / "s.db", _Clock(), _Site(_pages(1))
+    a = "https://s/0"
+    src = _cached(site, [a], db, clock)
+    _refresh(src)
+    clock.now += 8 * _DAY
+    site.outcomes[a] = status
+
+    assert _refresh(src) == []
+    site.fetched.clear()
+    clock.now += _DAY
+    assert _refresh(src) == []
+    assert site.fetched == []
+
+
+def test_an_empty_page_writes_an_empty_record(tmp_path: Path) -> None:
+    db, clock, site = tmp_path / "s.db", _Clock(), _Site(_pages(2))
+    a, b = list(site.bodies)
+    src = _cached(site, [a, b], db, clock)
+    _refresh(src)
+    clock.now += 8 * _DAY
+    site.bodies[a] = "<p>no cam here any more</p>"
+
+    assert _refresh(src) == [_target(1)]
+    site.fetched.clear()
+    assert _refresh(src) == [_target(1)]
+    assert site.fetched == []
+
+
+def test_pages_that_all_come_back_empty_keep_their_records(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    db, clock, site = tmp_path / "s.db", _Clock(), _Site(_pages(5))
+    src = _cached(site, list(site.bodies), db, clock)
+    _refresh(src)
+    clock.now += 8 * _DAY
+    for u in site.bodies:
+        site.bodies[u] = "<p>Just a moment...</p>"
+
+    assert sorted(_refresh(src)) == [_target(i) for i in range(5)]
+    assert "soft block" in caplog.text
+    site.fetched.clear()
+    _refresh(src)
+    assert len(site.fetched) == 5  # counted as failures, so retried
+
+
+def test_pages_relisted_with_a_newer_lastmod_count_towards_a_soft_block(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    db, clock, site = tmp_path / "s.db", _Clock(), _Site(_pages(5))
+    stamp = int(clock.now)
+    _refresh(_cached(site, dict.fromkeys(site.bodies, stamp), db, clock))
+    clock.now += _DAY
+    for u in site.bodies:
+        site.bodies[u] = "<p>Just a moment...</p>"
+
+    cams = _refresh(_cached(site, dict.fromkeys(site.bodies, stamp + 10), db, clock))
+
+    assert sorted(cams) == [_target(i) for i in range(5)]
+    assert "soft block" in caplog.text
+
+
+def test_one_page_keeping_its_cams_means_the_empties_are_real(
+    tmp_path: Path,
+) -> None:
+    db, clock, site = tmp_path / "s.db", _Clock(), _Site(_pages(6))
+    src = _cached(site, list(site.bodies), db, clock)
+    _refresh(src)
+    clock.now += 8 * _DAY
+    for u in list(site.bodies)[:5]:
+        site.bodies[u] = "<p>gone</p>"
+
+    assert _refresh(src) == [_target(5)]
+
+
+def test_a_refresh_stops_fetching_when_most_fetches_are_refused(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(
+        page_cache, "thread_imap", partial(fetch_mod.thread_imap, workers=1)
+    )
+    db, clock, site = tmp_path / "s.db", _Clock(), _Site(_pages(100))
+    src = _cached(site, list(site.bodies), db, clock)
+    _refresh(src)
+    clock.now += 8 * _DAY
+    site.fetched.clear()
+    site.outcomes = dict.fromkeys(site.bodies, "http-403")
+
+    assert len(_refresh(src)) == 100  # untried pages keep their records
+    assert len(site.fetched) < 30
+    assert "stopped fetching" in caplog.text
+
+
+def test_gone_pages_never_stop_a_refresh(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    clock, site = _Clock(), _Site({})
+    urls = [f"https://s/{i}" for i in range(40)]
+
+    _refresh(_cached(site, urls, tmp_path / "s.db", clock))
+
+    assert len(site.fetched) == 40
+    assert "stopped fetching" not in caplog.text
+
+
+def test_a_shrunken_index_deletes_no_records(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    db, clock, site = tmp_path / "s.db", _Clock(), _Site(_pages(10))
+    urls = list(site.bodies)
+    _refresh(_cached(site, urls, db, clock))
+    site.bodies["https://s/new"] = _yt(99)
+
+    assert _refresh(_cached(site, [*urls[:3], "https://s/new"], db, clock)) == [
+        *(_target(i) for i in range(3)),
+        _target(99),
+    ]
+    assert "keeping the records" in caplog.text
+    site.fetched.clear()
+    assert len(_refresh(_cached(site, urls, db, clock))) == 10
+    assert site.fetched == []
+
+
+def test_an_index_that_lists_half_drops_the_missing_records(tmp_path: Path) -> None:
+    db, clock, site = tmp_path / "s.db", _Clock(), _Site(_pages(10))
+    urls = list(site.bodies)
+    _refresh(_cached(site, urls, db, clock))
+    _refresh(_cached(site, urls[:5], db, clock))
+    site.fetched.clear()
+
+    _refresh(_cached(site, urls, db, clock))
+
+    assert sorted(site.fetched) == sorted(urls[5:])
+
+
+def test_a_store_that_fails_writes_says_so_once_per_refresh(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    clock, site = _Clock(), _Site(_pages(20))
+    store = Store(tmp_path / "s.db")
+    src = _StubSource(
+        site, list(site.bodies), pages=PageCache(store, "stub", clock=clock)
+    )
+    with contextlib.closing(store._conn):  # pyright: ignore[reportPrivateUsage]
+        pass  # a closed write connection: every write fails
+
+    assert len(_refresh(src)) == 20
+    lines = [r.getMessage() for r in caplog.records if "not saved" in r.getMessage()]
+    assert len(lines) == 2  # the first failure, naming the error; then the count
+    assert "stub's page index not saved, carrying on in memory —" in lines[0]
+    assert lines[1] == (
+        "store: 21 of stub's page-record writes not saved, carrying on in memory"
+    )
+
+
+def test_sitemap_lastmods_reads_each_entrys_date() -> None:
+    xml = """<urlset>
+    <url><loc>https://s/a</loc><lastmod>2026-11-01T10:00:00+00:00</lastmod></url>
+    <url><loc>https://s/b</loc><lastmod>2026-11-02</lastmod></url>
+    <url><loc>https://s/c</loc></url>
+    <url><loc>https://s/d</loc><lastmod>yesterday</lastmod></url>
+    </urlset>"""
+    assert base.sitemap_lastmods(xml) == {
+        "https://s/a": 1793527200,
+        "https://s/b": 1793577600,
+        "https://s/c": None,
+        "https://s/d": None,
+    }

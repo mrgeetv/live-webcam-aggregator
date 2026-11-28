@@ -43,6 +43,8 @@ class Config:
     # Per-source interval overrides in hours, by source name. Names are checked
     # against the real sources where they are known (app wiring), not here.
     source_interval_hours: dict[str, float] = field(default_factory=dict[str, float])
+    # Per-source page-fetch budgets per refresh, checked the same way.
+    source_budget: dict[str, int] = field(default_factory=dict[str, int])
 
 
 def _int_env(env: dict[str, str], key: str, default: int, minimum: int) -> int:
@@ -63,26 +65,32 @@ def _csv_set(raw: str) -> frozenset[str]:
     return frozenset(p.strip().casefold() for p in raw.split(",") if p.strip())
 
 
-def _intervals_env(env: dict[str, str], key: str) -> dict[str, float]:
-    """Parse `name=hours,…`; a bad entry warns and is skipped, the rest still apply."""
-    out: dict[str, float] = {}
+def _per_source_env[T: (int, float)](
+    env: dict[str, str], key: str, kind: type[T], unit: str
+) -> dict[str, T]:
+    """Parse `name=<unit>,…`; a bad entry warns and is skipped, the rest still apply."""
+    out: dict[str, T] = {}
     for entry in env.get(key, "").split(","):
         if not entry.strip():
             continue
         name, sep, raw = (p.strip() for p in entry.partition("="))
         try:
-            hours = float(raw)
+            value = kind(raw)
         except ValueError:
-            hours = math.nan
-        if not (sep and name and math.isfinite(hours) and hours > 0):
+            value = None
+        if not (
+            sep and name and value is not None and math.isfinite(value) and value > 0
+        ):
             log.warning(
-                "%s: ignoring %r — expected name=hours with hours > 0; that source "
-                "keeps its default",
+                "%s: ignoring %r — expected name=%s with %s > 0; that source keeps "
+                "its default",
                 key,
                 entry.strip(),
+                unit,
+                unit,
             )
             continue
-        out[name] = hours
+        out[name] = value
     return out
 
 
@@ -150,7 +158,10 @@ def load(env: dict[str, str] | None = None) -> Config:
         exclude_categories=_csv_set(e.get("EXCLUDE_CATEGORIES", "")),
         proxy_youtube=_bool_env(e, "PROXY_YOUTUBE", default=False),
         max_parallel_sources=_int_env(e, "MAX_PARALLEL_SOURCES", 4, 1),
-        source_interval_hours=_intervals_env(e, "SOURCE_INTERVAL_HOURS"),
+        source_interval_hours=_per_source_env(
+            e, "SOURCE_INTERVAL_HOURS", float, "hours"
+        ),
+        source_budget=_per_source_env(e, "SOURCE_BUDGET", int, "pages"),
     )
     _warn_on_suspect_config(cfg)
     _warn_legacy_env(e)

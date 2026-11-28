@@ -147,14 +147,34 @@ The app is two phases, decoupled by the live catalogue (`app.LiveCatalogue`):
   therefore run on worker threads and must not mutate the source (per-refresh state is
   built in `_page_urls`). A stream on several pages is yielded once per page, and
   `dedupe()` merges the copies by the same rule it applies across sources; the base
-  never drops them itself. Any other fetch map whose results are page bodies (a
+  never drops them itself. **The page cache comes free from the base**
+  (`sources/page_cache.py`): the index is read every refresh, but a page is fetched
+  only when it has no record (new, evicted, or listed with a `<lastmod>` newer than
+  its record: return a `{url: lastmod}` dict from `_page_urls`, via
+  `base.sitemap_lastmods`, when the index carries one) or its record is due (after a
+  random 50-100% of the class's `max_age_days`), up to the class's `budget` (None =
+  uncapped; `SOURCE_BUDGET` overrides it). A record is the page's titled cams, never its
+  body or a token. A page step's verdict is every fetch it made, noted per thread by
+  `page_cache.StepFetch`, so a hop that fails counts against its page (a hop's 404/410
+  is an answer, not a failure): a hook's fetches must stay on the step's thread. A
+  failed fetch keeps the old record and is retried
+  first, and three in a row wait a full max age; a 404/410 or an empty 200 writes an
+  empty record; liveness evicts a REUSED record whose cam comes back `dead-manifest` or
+  `resolve-failed` (a freshly fetched one stands: fetching it again finds the same
+  target). Three guards stop a block wiping records, each with a WARNING: re-fetched
+  pages that held cams all coming back empty (a soft block, at least 5), most of the
+  last 20 fresh fetches refused (early stop), and an index under half its last size
+  (nothing deleted). Sources off the base stay uncached: the API-fed ones (explore,
+  earthcam, shareju, livespotting, youtube-api), windy with its own rotation, and
+  wildlife-trusts, which names a cam by comparing several pages. Any other fetch map whose results are page bodies (a
   source's own `discover()`, or an index crawl in `_page_urls`) goes through
   `fetch.thread_imap` (an ordered stream with a bounded buffer), not `thread_map`,
   which holds every result until the last call finishes — a whole sitemap's pages at
   once, stacked across the sources building together. Maps with
   small results stay on `thread_map` (the docstrings say why).
   Add the instance to `active_sources` in `app._build_sources`, built with
-  `_source_fetcher(name)` — `impersonate=True` when the site's Cloudflare gate 403s
+  `_source_fetcher(name)` (and, on the base, `pages=_pages(name)`: a startup check
+  raises if a scraper has no page records) — `impersonate=True` when the site's Cloudflare gate 403s
   `requests` on its TLS/HTTP2 fingerprint (see the security model). Set `Candidate.predisc_key` so
   dedup can merge it (`yt:<id>` for YouTube, `hls:<normalised>` for direct m3u8, the
   site's own cam id where its URLs vary — `feratel:`, `viewsurf:`, `hdontap:`, in
@@ -456,9 +476,10 @@ The app is two phases, decoupled by the live catalogue (`app.LiveCatalogue`):
   several cams), and re-fetching the page is what re-arms it. So serve-time must still
   re-resolve the page, its `Resolved.ttl_seconds` must stay under that lapse (60 → ~48s
   cached), and a discovery-time token is useless to the liveness phase minutes later —
-  which is why skyline's cam pages are deliberately fetched twice per refresh (once to
-  discover, once to resolve at liveness) and that cost is not a bug to optimise away.
-  Its daily interval is the lever on that load.
+  which is why liveness re-fetches every skyline cam page with its own HLS each
+  refresh, whatever the page cache spared discovery, and that cost is not a bug to
+  optimise away. The cache spares skyline's discovery fetches, not that one; its daily
+  interval is the real lever.
 - camscape aggregates from many providers. The cam list is the `webcam-sitemap*.xml`
   files named in `sitemap_index.xml`: they hold exactly the cams the category pages show
   as live, leaving out each page's "Gone quiet" box. The `/showing/` index is still
@@ -763,6 +784,12 @@ Rules that must survive refactors:
   makes `BEGIN IMMEDIATE` impossible, no-ops `foreign_keys=ON` and pins read
   snapshots).
 - No transaction spans a network fetch: fetch, then write.
+- Page records commit as each page is taken, index rows when the index is read and
+  evictions after liveness, through a source's own `PageCache` handle (its rows only);
+  none of it reaches the playlist until that source's refresh is accepted. Its writes
+  are `quiet=True` and keyed by the source, as the refresh save is: a failing store
+  logs the first page write's error and then one count per refresh, not a WARNING per
+  page, and the source's next good refresh save clears its `failing`.
 - Playback never reads it: `/stream` reads `LiveCatalogue` and `ResolveCache` only.
   The merge runs before the save, so a save that fails or raises can't hold it back.
 - The schema is `store_migrations.MIGRATIONS`, append-only steps (step i is its i-th

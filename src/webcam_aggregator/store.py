@@ -183,13 +183,23 @@ class Store:
         with self._failing_lock:
             return "failing" if self._failing else "ok"
 
-    def write(self, label: str, fn: Callable[[Tx], None]) -> bool:
+    def write(
+        self,
+        label: str,
+        fn: Callable[[Tx], None],
+        *,
+        key: str | None = None,
+        quiet: bool = False,
+    ) -> bool:
         """Run `fn` in one transaction; return whether it committed.
 
         A failure rolls back, logs a WARNING naming `label` and marks the store
-        `failing` until a write under that same label commits: another label saving
-        says nothing about this one.
+        `failing` until a write under the same `key` (default: the label) commits:
+        another key saving says nothing about this one. A `quiet` caller, writing many
+        small rows, gets that WARNING only for a key's first failure and counts the
+        rest itself.
         """
+        k = label if key is None else key
         try:
             with self._transaction() as tx:
                 fn(tx)
@@ -197,7 +207,10 @@ class Store:
         # while binding it.
         except (sqlite3.Error, UnicodeEncodeError) as exc:
             with self._failing_lock:
-                self._failing.add(label)
+                already = k in self._failing
+                self._failing.add(k)
+            if quiet and already:
+                return False
             log.warning(
                 "store: %s not saved, carrying on in memory — %s (%s): %s",
                 label,
@@ -207,8 +220,8 @@ class Store:
             )
             return False
         with self._failing_lock:
-            healed = label in self._failing
-            self._failing.discard(label)
+            healed = k in self._failing
+            self._failing.discard(k)
             healed = healed and not self._failing
         if healed:
             log.info("store: writing again")

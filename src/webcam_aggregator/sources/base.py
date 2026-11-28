@@ -6,16 +6,19 @@ import html as htmllib
 import re
 from abc import ABC, abstractmethod
 from dataclasses import replace
+from datetime import UTC, datetime
 from html.entities import html5
 from typing import TYPE_CHECKING, Protocol
 from urllib.parse import unquote, urljoin, urlsplit
 
-from webcam_aggregator.fetch import FetcherProtocol, thread_imap
 from webcam_aggregator.hosts import on_host
 from webcam_aggregator.models import Candidate
+from webcam_aggregator.sources.page_cache import PageCache, Step, StepFetch
 
 if TYPE_CHECKING:
-    from collections.abc import Iterable, Iterator
+    from collections.abc import Collection, Iterable, Iterator
+
+    from webcam_aggregator.fetch import FetcherProtocol
 
 # `embed/videoseries?list=` (a playlist) and `embed/live_stream?channel=` (a channel's
 # current live) are 11 characters long, exactly like a video id: the lookahead keeps
@@ -293,6 +296,37 @@ def extract_candidates(html: str, *, page_url: str, source: str) -> Iterator[Can
         )
 
 
+# A sitemap's <url> entry: its body stops at the next <url> or </url>, so an unclosed
+# entry costs one span, not a rescan of the rest of the sitemap.
+_SITEMAP_URL = re.compile(r"<url>((?:[^<]|<(?!/?url>))*+)</url>")
+_SITEMAP_LOC = re.compile(r"<loc>([^<]+)</loc>")
+_SITEMAP_LASTMOD = re.compile(r"<lastmod>([^<]+)</lastmod>")
+
+
+def _seconds(stamp: str) -> int | None:
+    try:
+        when = datetime.fromisoformat(stamp.strip())
+    except ValueError:
+        return None
+    return int((when if when.tzinfo else when.replace(tzinfo=UTC)).timestamp())
+
+
+def sitemap_lastmods(xml: str) -> dict[str, int | None]:
+    """Map each `<loc>` in a sitemap to its `<lastmod>` in unix seconds, or None."""
+    out: dict[str, int | None] = {}
+    for entry in _SITEMAP_URL.finditer(xml):
+        loc = _SITEMAP_LOC.search(entry.group(1))
+        if loc:
+            mod = _SITEMAP_LASTMOD.search(entry.group(1))
+            out[loc.group(1).strip()] = _seconds(mod.group(1)) if mod else None
+    return out
+
+
+def newest(a: int | None, b: int | None) -> int | None:
+    """Return the later of two `<lastmod>`s, for a page a sitemap lists twice."""
+    return b if a is None else a if b is None else max(a, b)
+
+
 class HtmlScraperSource[Ctx](ABC):
     """Shared crawl loop for HTML scraper sources.
 
@@ -309,15 +343,34 @@ class HtmlScraperSource[Ctx](ABC):
 
     name: str
     interval_hours: float
-    _fetch: FetcherProtocol
+    # Fresh page fetches per refresh, None for no cap; SOURCE_BUDGET overrides it.
+    budget: int | None = None
+    # How long a page record serves before the page is due again (each record is due
+    # after a random 50-100% of it, so a big crawl spreads over the days).
+    max_age_days: float = 7
+    _fetch: StepFetch
+    _pages: PageCache
 
-    def __init__(self, fetch: FetcherProtocol) -> None:
-        """Take the `fetch` used to crawl the site."""
-        self._fetch = fetch
+    def __init__(
+        self, fetch: FetcherProtocol, *, pages: PageCache | None = None
+    ) -> None:
+        """Take the `fetch` used to crawl the site, and the store's `pages` for it.
+
+        With no `pages`, every page is fetched every refresh.
+        """
+        self._fetch = StepFetch(fetch)
+        self._pages = pages if pages is not None else PageCache(None, self.name)
+        if self._pages.source != self.name:
+            msg = f"{self.name} given {self._pages.source}'s page records"
+            raise ValueError(msg)
 
     @abstractmethod
-    def _page_urls(self) -> list[str]:
-        """Return the cam detail-page URLs to scrape (from a sitemap, a listing...)."""
+    def _page_urls(self) -> list[str] | dict[str, int | None]:
+        """Return the cam detail-page URLs to scrape (from a sitemap, a listing...).
+
+        A dict maps each URL to its sitemap `<lastmod>` (see `sitemap_lastmods`), so a
+        page changed since its record was made is fetched again.
+        """
 
     @abstractmethod
     def _page_meta(self, html: str, url: str) -> tuple[str | None, Ctx]:
@@ -343,22 +396,41 @@ class HtmlScraperSource[Ctx](ABC):
         """
         return extract_candidates(html, page_url=url, source=self.name)
 
-    def _page_cams(self, url: str) -> list[Candidate]:
-        """Fetch one cam page and return its titled cams (none if the fetch failed)."""
-        html = self._fetch.get(url)
-        if not html:
-            return []
-        category, ctx = self._page_meta(html, url)
-        return [
-            replace(c, title=self._title_for(c, url, category, ctx), category=category)
-            for c in self._candidates(html, url)
-        ]
+    def _page_step(self, url: str) -> Step:
+        """Fetch one cam page and return its titled cams, with each fetch's outcome."""
+        with self._fetch.noting() as outcomes:
+            html = self._fetch.get(url)
+            if not html:
+                return Step([], outcomes)
+            category, ctx = self._page_meta(html, url)
+            cams = [
+                replace(
+                    c, title=self._title_for(c, url, category, ctx), category=category
+                )
+                for c in self._candidates(html, url)
+            ]
+        return Step(cams, outcomes)
 
     def discover(self) -> Iterator[Candidate]:
         """Crawl the cam pages concurrently and yield their cams in page order.
 
-        A stream on several pages comes out once per page; `dedup.dedupe` merges the
-        copies, as it does for every source.
+        Only the pages the page cache selects are fetched; the rest come from their
+        records. A stream on several pages comes out once per page; `dedup.dedupe`
+        merges the copies, as it does for every source.
         """
-        for cams in thread_imap(self._page_cams, self._page_urls()):
-            yield from cams
+        urls = self._page_urls()
+        index = urls if isinstance(urls, dict) else dict.fromkeys(urls)
+        yield from self._pages.crawl(
+            index,
+            self._page_step,
+            budget=self.budget,
+            max_age_seconds=self.max_age_days * 86400,
+        )
+
+    def evict(self, dead_targets: Collection[str]) -> None:
+        """Evict the records the last refresh reused that hold a dead target.
+
+        Liveness calls this with the targets that failed it (`dead-manifest`,
+        `resolve-failed`), so the next refresh fetches those pages afresh.
+        """
+        self._pages.evict(dead_targets)

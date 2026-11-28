@@ -1,4 +1,13 @@
+from __future__ import annotations
+
+from typing import TYPE_CHECKING
+
 from webcam_aggregator.sources.camsecure import CamSecureSource
+from webcam_aggregator.sources.page_cache import PageCache
+from webcam_aggregator.store import Store
+
+if TYPE_CHECKING:
+    from pathlib import Path
 
 _BASE = "https://www.camsecure.co.uk"
 _SITEMAP = f"{_BASE}/sitemap.xml"
@@ -126,3 +135,41 @@ def test_a_sitemap_entry_off_camsecures_host_is_never_fetched() -> None:
     fetch = _RecordingFetch(f"<urlset><url><loc>{off_host}</loc></url></urlset>")
     list(CamSecureSource(fetch).discover())
     assert off_host not in fetch.fetched
+
+
+class _DatedSitemap:
+    """camsecure with a `<lastmod>` on each sitemap entry, noting what it fetches."""
+
+    lastmod: dict[str, str]
+    fetched: list[str]
+
+    def __init__(self) -> None:
+        self.lastmod = {
+            f"{_BASE}/Camsecure3/Brixham_Harbour.html": "2026-11-01",
+            f"{_BASE}/CoastwatchRedcarWebcam.html": "2026-11-01",
+        }
+        self.fetched = []
+
+    def get(self, url: str, _timeout: float = 20.0) -> str | None:
+        if url == _SITEMAP:
+            return "<urlset>%s</urlset>" % "".join(  # noqa: UP031
+                f"<url><loc>{u}</loc><lastmod>{d}</lastmod></url>"
+                for u, d in self.lastmod.items()
+            )
+        self.fetched.append(url)
+        return _PAGES.get(url)
+
+
+def test_a_page_whose_lastmod_moves_on_is_fetched_again(tmp_path: Path) -> None:
+    site = _DatedSitemap()
+    pages = PageCache(Store(tmp_path / "s.db"), "camsecure", clock=lambda: 1.8e9)
+    src = CamSecureSource(site, pages=pages)
+    first = sorted(c.target_url for c in src.discover())
+    site.fetched.clear()
+    site.lastmod[f"{_BASE}/CoastwatchRedcarWebcam.html"] = "2027-12-01"
+
+    assert sorted(c.target_url for c in src.discover()) == first
+    assert site.fetched == [
+        f"{_BASE}/CoastwatchRedcarWebcam.html",
+        "https://camsecure.co/httpswebcam/camsecure/redcar1.html",
+    ]
