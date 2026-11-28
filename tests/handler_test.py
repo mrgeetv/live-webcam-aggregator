@@ -297,10 +297,10 @@ def test_health_returns_correct_json() -> None:
 
 
 @pytest.mark.parametrize(
-    ("store", "healthy"), [("ok", True), ("storeless", True), ("failing", False)]
+    ("store", "healthy"), [("ok", True), ("storeless", False), ("failing", False)]
 )
 def test_health_reports_the_store(store: str, *, healthy: bool) -> None:
-    """A failing store turns healthy false; storeless is reported, not unhealthy."""
+    """A store that isn't saving, failing or storeless, turns healthy false."""
     catalogue, _ = _make_catalogue()
     server, port = _start_server(catalogue, store_status=store)
     try:

@@ -13,14 +13,16 @@ span a network fetch: fetch first, then write. Playback never reads the store.
 from __future__ import annotations
 
 import contextlib
+import fcntl
 import logging
 import os
+import shutil
 import sqlite3
 import tempfile
 import threading
 import time
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, BinaryIO
 
 from webcam_aggregator.store_migrations import MIGRATIONS
 
@@ -112,14 +114,15 @@ class Store:
     _path: Path
     _conn: sqlite3.Connection
     _lock: threading.Lock
-    _tmp: tempfile.TemporaryDirectory[str] | None
-    _failing: bool
+    _failing_lock: threading.Lock
+    _tmp: _Throwaway | None
+    _failing: set[str]  # labels whose last write failed
 
     def __init__(
         self,
         path: Path,
         *,
-        tmp: tempfile.TemporaryDirectory[str] | None = None,
+        tmp: _Throwaway | None = None,
     ) -> None:
         """Open the DB at `path`, creating and migrating it as needed.
 
@@ -129,7 +132,8 @@ class Store:
         self._path = path
         self._tmp = tmp
         self._lock = threading.Lock()
-        self._failing = False
+        self._failing_lock = threading.Lock()
+        self._failing = set()
         if path.exists():
             _check(path)
         # autocommit=True, never False: False makes BEGIN IMMEDIATE impossible,
@@ -175,19 +179,24 @@ class Store:
         """`storeless`, `failing` while writes fail, else `ok`: /health's `store`."""
         if self._tmp is not None:
             return "storeless"
-        return "failing" if self._failing else "ok"
+        with self._failing_lock:
+            return "failing" if self._failing else "ok"
 
     def write(self, label: str, fn: Callable[[Tx], None]) -> bool:
         """Run `fn` in one transaction; return whether it committed.
 
         A failure rolls back, logs a WARNING naming `label` and marks the store
-        `failing` until a write commits again.
+        `failing` until a write under that same label commits: another label saving
+        says nothing about this one.
         """
         try:
             with self._transaction() as tx:
                 fn(tx)
-        except sqlite3.Error as exc:
-            self._failing = True
+        # UnicodeEncodeError: a value SQLite can't take (a lone surrogate), raised
+        # while binding it.
+        except (sqlite3.Error, UnicodeEncodeError) as exc:
+            with self._failing_lock:
+                self._failing.add(label)
             log.warning(
                 "store: %s not saved, carrying on in memory — %s (%s): %s",
                 label,
@@ -196,8 +205,11 @@ class Store:
                 exc,
             )
             return False
-        if self._failing:
-            self._failing = False
+        with self._failing_lock:
+            healed = label in self._failing
+            self._failing.discard(label)
+            healed = healed and not self._failing
+        if healed:
             log.info("store: writing again")
         return True
 
@@ -230,14 +242,52 @@ class Store:
             self._tmp.cleanup()
 
 
+_STORELESS_PREFIX = "webcam-aggregator-"
+# Held under an exclusive flock while its store is open: the kernel drops the lock
+# when the process dies, however it dies, so an unlocked directory is a leftover.
+_IN_USE = "in-use"
+
+
+class _Throwaway:
+    """A storeless store's temp directory, marked in use until it is cleaned up."""
+
+    path: Path
+    _dir: tempfile.TemporaryDirectory[str]
+    _held: BinaryIO
+
+    def __init__(self) -> None:
+        self._dir = tempfile.TemporaryDirectory(prefix=_STORELESS_PREFIX)
+        self.path = Path(self._dir.name)
+        self._held = (self.path / _IN_USE).open("wb")
+        fcntl.flock(self._held, fcntl.LOCK_EX)
+
+    def cleanup(self) -> None:
+        self._dir.cleanup()
+        self._held.close()
+
+
+def _sweep_storeless() -> None:
+    """Delete the temp directories of storeless stores whose process has died."""
+    for d in Path(tempfile.gettempdir()).glob(f"{_STORELESS_PREFIX}*"):
+        try:
+            with (d / _IN_USE).open("rb") as f:
+                fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                shutil.rmtree(d, ignore_errors=True)
+        # Locked: a live store. Missing: not one of ours, or still being created.
+        except OSError:
+            continue
+
+
 def open_storeless() -> Store:
     """Open a throwaway store in a temp directory, discarded on close or exit.
 
     A file, not :memory:, so the same code, connections and pragmas run either way:
-    an in-memory DB can't be shared across connections under WAL.
+    an in-memory DB can't be shared across connections under WAL. A process killed
+    outright runs no cleanup, so this first clears what such a process left.
     """
-    tmp = tempfile.TemporaryDirectory(prefix="webcam-aggregator-")
-    return Store(Path(tmp.name) / _DB_NAME, tmp=tmp)
+    _sweep_storeless()
+    tmp = _Throwaway()
+    return Store(tmp.path / _DB_NAME, tmp=tmp)
 
 
 _OPEN_ERRORS = (sqlite3.Error, OSError, _UnusableError)
@@ -281,9 +331,16 @@ def _unusable(path: Path) -> str | None:
         if os.statvfs(path.parent).f_flag & os.ST_RDONLY:
             return f"{path.parent} is on a read-only mount"
         uid, gid = os.getuid(), os.getgid()
+        if not os.path.ismount(path.parent):
+            return (
+                f"it isn't writable by this process (uid {uid}, gid {gid}) and "
+                f"nothing is mounted at {path.parent}: mount a host directory there "
+                f"owned by {uid}:{gid}, then restart"
+            )
         return (
             f"it isn't writable by this process (uid {uid}, gid {gid}: on the host, "
-            f"run `chown -R {uid}:{gid}` on the directory mounted at {path.parent})"
+            f"run `chown -R {uid}:{gid}` on the directory mounted at {path.parent}, "
+            "then restart)"
         )
     return None
 

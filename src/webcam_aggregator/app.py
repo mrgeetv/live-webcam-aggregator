@@ -463,9 +463,10 @@ class _Handler(BaseHTTPRequestHandler):
         unhealthy = st["unhealthy"]
         # Single rollup for a JSON-query uptime monitor ($.healthy == true).
         # False before every source has refreshed once, while any source is failing
-        # (even if the empty-guard masks it), and while store writes fail.
+        # (even if the empty-guard masks it), and while the store isn't saving
+        # (writes failing, or running storeless).
         store = self.deps.store_status()
-        healthy = st["ready"] and not unhealthy and store != "failing"
+        healthy = st["ready"] and not unhealthy and store == "ok"
         payload = {
             "ready": st["ready"],
             "healthy": healthy,

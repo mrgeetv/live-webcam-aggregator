@@ -4,6 +4,9 @@ import contextlib
 import logging
 import os
 import sqlite3
+import subprocess
+import sys
+import tempfile
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, override
 
@@ -179,23 +182,6 @@ def test_a_corrupt_db_is_moved_aside_for_a_fresh_one(
 
 
 @pytest.mark.skipif(os.geteuid() == 0, reason="root can write anywhere")
-def test_an_unwritable_directory_says_how_to_fix_it(
-    tmp_path: Path, caplog: pytest.LogCaptureFixture
-) -> None:
-    data = tmp_path / "data"
-    data.mkdir()
-    mode = data.stat().st_mode
-    data.chmod(0o555)
-    try:
-        with caplog.at_level(logging.WARNING, logger="webcam-aggregator.store"):
-            s = store.open_store(data / "webcam-aggregator.db")
-    finally:
-        data.chmod(mode)
-    s.close()
-    assert s.status == "storeless"
-    assert f"chown -R {os.getuid()}:{os.getgid()}" in caplog.text
-
-
 def test_a_sqlite_with_the_wal_reset_bug_runs_storeless(
     tmp_path: Path, caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -273,8 +259,50 @@ def test_a_failing_store_heals_on_the_next_good_write(
 
             uncap = "PRAGMA max_page_count = 1073741823"
             assert s.write("uncap", lambda tx: tx.execute(uncap))
+            assert s.write("fill", big)
             assert s.status == "ok"
             assert "writing again" in caplog.text
+    finally:
+        s.close()
+
+
+def test_one_labels_good_write_does_not_hide_anothers_failure(tmp_path: Path) -> None:
+    """A source whose writes keep failing keeps the store failing, whatever saves."""
+    s = store.Store(tmp_path / "w.db")
+
+    def bad(tx: store.Tx) -> None:
+        tx.execute("INSERT INTO kept_cam (source) VALUES ('a')")  # NOT NULL columns
+
+    def good(tx: store.Tx) -> None:
+        tx.execute("DELETE FROM kept_cam WHERE source = 'b'")
+
+    try:
+        assert not s.write("a's refresh", bad)
+        assert s.write("b's refresh", good)
+        assert s.status == "failing"
+        assert s.write("a's refresh", good)
+        assert s.status == "ok"
+    finally:
+        s.close()
+
+
+def test_a_value_sqlite_cannot_encode_is_a_failed_write(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    s = store.Store(tmp_path / "w.db")
+
+    def surrogate(tx: store.Tx) -> None:
+        tx.execute(
+            "INSERT INTO kept_cam (source, pos, title, source_page_url, target_url) "
+            "VALUES ('a', 0, ?, 'p', 'u')",
+            ("\ud83c",),
+        )
+
+    try:
+        with caplog.at_level(logging.WARNING, logger="webcam-aggregator.store"):
+            assert not s.write("a's refresh", surrogate)
+        assert s.status == "failing"
+        assert "a's refresh not saved" in caplog.text
     finally:
         s.close()
 
@@ -289,6 +317,103 @@ def test_a_path_with_uri_characters_reads_its_own_db(tmp_path: Path) -> None:
         assert s.read("SELECT count(*) FROM kept_cam") == [(0,)]
     finally:
         s.close()
+
+
+_KILLED_MID_WRITE = """
+import os, sqlite3, sys
+conn = sqlite3.connect(sys.argv[1], autocommit=True)
+conn.execute("PRAGMA journal_mode = WAL")
+conn.execute("PRAGMA wal_autocheckpoint = 0")
+conn.execute("CREATE TABLE IF NOT EXISTS t (x INTEGER)")
+conn.execute("INSERT INTO t VALUES (1)")
+conn.execute(f"PRAGMA user_version = {int(sys.argv[2])}")
+os._exit(0)
+"""
+
+
+def test_a_newer_db_with_a_live_wal_is_left_untouched(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """As SIGTERM leaves it: the -wal holds data the main file doesn't have yet."""
+    path = tmp_path / "webcam-aggregator.db"
+    subprocess.run(  # noqa: S603 - our own interpreter and script
+        [sys.executable, "-c", _KILLED_MID_WRITE, str(path), str(len(MIGRATIONS) + 1)],
+        check=True,
+    )
+    wal = Path(f"{path}-wal")
+    assert wal.stat().st_size > 0
+    before = (path.read_bytes(), wal.read_bytes())
+
+    with caplog.at_level(logging.WARNING, logger="webcam-aggregator.store"):
+        s = store.open_store(path)
+    s.close()
+
+    assert s.status == "storeless"
+    assert (path.read_bytes(), wal.read_bytes()) == before
+
+
+def test_an_unmounted_unwritable_directory_says_to_mount_one(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    data = tmp_path / "data"
+    data.mkdir()
+    mode = data.stat().st_mode
+    data.chmod(0o555)
+    try:
+        with caplog.at_level(logging.WARNING, logger="webcam-aggregator.store"):
+            s = store.open_store(data / "webcam-aggregator.db")
+    finally:
+        data.chmod(mode)
+    s.close()
+    assert s.status == "storeless"
+    assert "nothing is mounted at" in caplog.text
+    assert f"owned by {os.getuid()}:{os.getgid()}" in caplog.text
+    assert "then restart" in caplog.text
+
+
+def test_a_mounted_unwritable_directory_says_chown_then_restart(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    data = tmp_path / "data"
+    data.mkdir()
+    monkeypatch.setattr(os.path, "ismount", lambda p: Path(p) == data)
+    mode = data.stat().st_mode
+    data.chmod(0o555)
+    try:
+        with caplog.at_level(logging.WARNING, logger="webcam-aggregator.store"):
+            store.open_store(data / "webcam-aggregator.db").close()
+    finally:
+        data.chmod(mode)
+    assert f"run `chown -R {os.getuid()}:{os.getgid()}`" in caplog.text
+    assert "then restart" in caplog.text
+    assert "nothing is mounted" not in caplog.text
+
+
+_LEFT_BEHIND = """
+import os
+from webcam_aggregator import store
+s = store.open_storeless()
+os._exit(0)
+"""
+
+
+def test_a_storeless_store_sweeps_up_after_a_killed_one(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A killed process runs no cleanup, so the next one clears what it left."""
+    src = Path(store.__file__).parents[1]
+    env = {**os.environ, "TMPDIR": str(tmp_path), "PYTHONPATH": str(src)}
+    subprocess.run([sys.executable, "-c", _LEFT_BEHIND], env=env, check=True)  # noqa: S603
+    assert any(tmp_path.iterdir())
+    monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))
+    alive = store.open_storeless()
+    try:
+        fresh = store.open_storeless()  # must leave the live one alone
+        fresh.close()
+        assert len(list(tmp_path.iterdir())) == 1
+        assert alive.write("a's refresh", lambda tx: tx.execute("SELECT 1"))
+    finally:
+        alive.close()
 
 
 def test_a_read_only_mount_says_so_not_chown(

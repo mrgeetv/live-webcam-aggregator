@@ -754,9 +754,11 @@ Rules that must survive refactors:
   `sqlite3` (`tests/sqlite_owner_test.py` fails if one does). Other modules write SQL through its helpers: `Store.write(label, fn)` runs
   `fn` in one `BEGIN IMMEDIATE` transaction on the single write connection, behind a
   lock held for the whole transaction, and on a SQLite error rolls back, logs a WARNING
-  and returns False so the caller carries on in memory. A failed write marks the store
-  `failing` (/health's `store`, which turns `healthy` false) until one commits again;
-  every later write is still attempted, so it heals with no restart. `Store.read` opens a fresh
+  and returns False so the caller carries on in memory (a value SQLite can't encode,
+  such as a lone surrogate, counts as a SQLite error). A failed write marks the store
+  `failing` (/health's `store`, which turns `healthy` false) until a write under the
+  same label commits, so one source's good saves can't hide another's failures; every
+  later write is still attempted, so it heals with no restart. `Store.read` opens a fresh
   `query_only` connection per call. `autocommit=True` everywhere, never `False` (it
   makes `BEGIN IMMEDIATE` impossible, no-ops `foreign_keys=ON` and pins read
   snapshots).
@@ -771,10 +773,13 @@ Rules that must survive refactors:
 - `open_store` never fails startup. A store it can't use logs a WARNING saying why and
   the app runs **storeless**: a throwaway temp-file DB, same code and pragmas,
   discarded at exit (`app.stop_on_sigterm` deletes it, since a killed process runs no
-  finalisers; not `:memory:`, which WAL can't share across connections). The
+  finalisers, and each new storeless store sweeps up the directories of dead ones,
+  told apart by an `flock` the kernel drops with its process; not `:memory:`, which
+  WAL can't share across connections). Storeless turns `healthy` false. The
   reasons: SQLite below 3.51.3 (its WAL-reset corruption bug); a directory or file the
-  process can't write (the WARNING prints `chown` with the process's real uid:gid, or
-  names a read-only mount, where chown can't help); a
+  process can't write (the WARNING prints `chown` with the process's real uid:gid,
+  says to mount a directory when nothing is mounted at /data, or names a read-only
+  mount, where chown can't help); a
   `user_version` above `len(MIGRATIONS)`, a rolled-back image, whose file is left
   byte-identical so re-upgrading picks it back up; `journal_mode=WAL` not answering
   `wal` (SQLite keeps the old mode rather than raising); or any other open error.
@@ -1039,8 +1044,8 @@ This project enforces Python version consistency:
 - `.python-version` - Source of truth (currently 3.15)
 - `Dockerfile` - `ARG RUNTIME_IMAGE` default must use `dhi.io/python:{version}-alpine{alpine}`
 - `docker-compose.yml` - `RUNTIME_IMAGE` build arg must use `python:{version}-alpine{alpine}`
-  on the Dockerfile's Alpine release (Alpine, not Debian's slim, whose SQLite is below
-  the store's floor)
+  on the Dockerfile's Alpine release (its SQLite must meet the store's 3.51.3 floor,
+  which is why it is Alpine)
 - `pyrightconfig.json` - Must have `pythonVersion` matching .python-version
 - `pyproject.toml` - `requires-python` must be `=={version}.*`
 - Pre-commit hook validates synchronization automatically
