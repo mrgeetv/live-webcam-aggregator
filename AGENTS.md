@@ -332,7 +332,10 @@ The app is two phases, decoupled by the live catalogue (`app.LiveCatalogue`):
   buries the worst outages; and a block **can return HTTP 200** (a challenge or consent
   page), so "0 failed" is not the same as "nothing wrong" — fetched-ok-but-extracted-
   nothing needs its own warning. A gradual decline rather than a cliff points at
-  progressive challenge/rate-limiting rather than a hard IP ban.
+  progressive challenge/rate-limiting rather than a hard IP ban. A hard ban can also
+  answer nothing at all (camscape drops the connection): every fetch times out, which
+  the source line flags as `no connection`, and only a fetch from another network
+  tells it from an outage.
 - **A Cloudflare `Just a moment...` 403 is not proof the page needs JavaScript.** It is
   also what a TLS/HTTP2 **fingerprint** gate serves to `requests`, whatever the headers.
   Before writing a source off, A/B the same URL from the same egress through curl_cffi

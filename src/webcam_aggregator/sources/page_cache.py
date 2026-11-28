@@ -529,6 +529,8 @@ class _Crawl:
     _telling: list[bool]
     fetched: int
     skipped: int
+    # This refresh's block-shaped answers to the pages' own fetches, by outcome.
+    _refusals: dict[str, int]
     # Pages new or due this refresh, budget aside.
     wanted: int
 
@@ -553,6 +555,7 @@ class _Crawl:
         self._telling = []
         self.fetched = 0
         self.skipped = 0
+        self._refusals = {}
         self.wanted = 0
         self._read_index(complete=complete)
 
@@ -670,6 +673,8 @@ class _Crawl:
         )
         refused = self._cache.recent_refused
         refused.append(own in _BLOCK_SHAPED)
+        if own in _BLOCK_SHAPED:
+            self._refusals[own] = self._refusals.get(own, 0) + 1
         self._cache.refused_streak = (
             self._cache.refused_streak + 1 if own in _BLOCK_SHAPED else 0
         )
@@ -739,10 +744,14 @@ class _Crawl:
         if self.skipped:
             log.warning(
                 "%s: stopped fetching after %d pages, most of the last %d refused "
-                "(blocked?); %d pages not fetched serve their records, if any",
+                "(%s; blocked?); %d pages not fetched serve their records, if any",
                 name,
                 self.fetched,
                 len(refused),
+                ", ".join(
+                    f"{n}x {o}"
+                    for o, n in sorted(self._refusals.items(), key=lambda kv: -kv[1])
+                ),
                 self.skipped,
             )
         elif self.fetched and self._cache.refused_streak >= _REFUSED_WARN_STREAK:

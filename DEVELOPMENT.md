@@ -278,16 +278,20 @@ skyline: no extractor for 76 candidate(s) — top hosts: 40x rtsp.me, 20x ivideo
 skyline: top resolve failures — 214x yt-dlp failed: ERROR: [youtube] Sign in to confirm you're not a bot
 ```
 
-A source that comes back empty says **why**, at `WARNING`, in one of two shapes:
+A source that comes back empty says **why**, at `WARNING`, in one of these shapes:
 
 ```text
 skyline: 0 kept / 0 discovered — 12 fetched, 0 ok (12x http-403 www.skylinewebcams.com)
+camscape: 0 kept / 0 discovered — 2 fetched, 0 ok (2x timeout www.camscape.com): no connection (an IP block, or the site down?)
 skyline: 0 kept / 0 discovered — 12 fetched ok but extracted 0 URLs (site layout changed, or a soft block returning 200?)
+cxtvlive: 0 kept / 0 discovered — 44 fetched, 42 failed: 42x http-403 www.cxtvlive.com; the 2 ok extracted 0 URLs (site layout changed, or a soft block returning 200?)
 ```
 
-The second is the one a pure failure counter can't see: a Cloudflare/consent
-interstitial is an HTTP 200, so "0 failed" would be true and completely misleading.
-It also covers a site redesign. Fetch outcomes are counted **per source** (each source
+The second is a site that never answered: every fetch timed out or was refused at
+the connection, which from one host looks the same whether the site dropped our IP or
+is down; fetch it from another network to tell. The last two are what a pure failure
+counter can't see: a Cloudflare/consent interstitial is an HTTP 200, so "0 failed"
+would be true and completely misleading. They also cover a site redesign. Fetch outcomes are counted **per source** (each source
 has its own `Fetcher`), because a fully blocked source makes very few requests — skyline
 manages a dozen — so a global "top failing hosts" view would rank it below healthy sources'
 routine dead-cam probes. Outcome labels: `ok`, `http-<status>`, `timeout`, `conn-error`,
@@ -330,6 +334,8 @@ more than twice its interval old is not served and refreshes first:
 ```text
 store: loaded explore, skyline, feratel; over age, so starting as new: windy
 ```
+
+On a first start it says `store: nothing stored yet`.
 
 A store the app can't use logs one `WARNING` saying why, and the app runs
 storeless (nothing survives a restart; everything else works):
@@ -395,7 +401,7 @@ Guards stop a block emptying the records, each logging a `WARNING` on the source
 
 ```text
 skyline: 12 fetched pages came back empty while no page showed cams; a soft block? keeping their records
-skyline: stopped fetching after 20 pages, most of the last 20 refused (blocked?); 2400 pages not fetched serve their records, if any
+skyline: stopped fetching after 20 pages, most of the last 20 refused (18x http-403, 2x timeout; blocked?); 2400 pages not fetched serve their records, if any
 skyline: the last 5 fresh fetches were all refused (blocked?)
 skyline: index lists 300 pages, under half the 6000 it listed before; keeping the records of the pages it left out
 skyline: index has listed under half its pages 2 refreshes in a row; dropping the records of the 5700 pages it left out
