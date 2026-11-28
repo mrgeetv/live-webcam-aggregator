@@ -51,7 +51,7 @@ with how many cams are actually up and with `EXCLUDE_CATEGORIES`.
   every source's latest cams (de-duplicated, mapped to a unified category) into a
   playlist of stable internal URLs. Up to `MAX_PARALLEL_SOURCES` refreshes run at
   once. The big crawls take minutes to tens of minutes, and that time is dominated by
-  *waiting*, not work: a site that rate-limits (429/503) is backed off per host. So it
+  *waiting*, not work: a site that rate-limits (429/503) or stops taking connections is backed off per host. So it
   depends on your egress IP far more than on your hardware, and it's why raising
   `SCRAPE_WORKERS` doesn't reliably speed it up. What each refresh found is kept in a
   small store under `/data`, so a restart serves the playlist at once (see
@@ -248,7 +248,7 @@ All via environment variables (see `.env.example`):
 | `MAX_PARALLEL_SOURCES` | `4` | How many source refreshes (discover + liveness) run at once (min 1). Total concurrency ≈ this × `SCRAPE_WORKERS`; due sources queue, most overdue first |
 | `PROXY_YOUTUBE` | `false` | `false` redirects players straight to YouTube (lower latency, but playback stops when YouTube's ~6h stream token expires — reselect to resume; a player retrying a stream that failed gets a freshly resolved one). `true` proxies YouTube through the server so it keeps playing past that, at a small latency cost |
 | `PUBLIC_BASE_URL` | `http://localhost:8000` | Externally-reachable base for the emitted URLs |
-| `SCRAPE_WORKERS` | `min(16, cpu×4)` | Per-source concurrency for scraping + liveness during a refresh (refreshes also run concurrently). Lower it to reduce peak memory (at the cost of slower refreshes). A host that starts rate-limiting (429/503) is backed off adaptively per host, so the effective rate to that host can drop below what this implies |
+| `SCRAPE_WORKERS` | `min(16, cpu×4)` | Per-source concurrency for scraping + liveness during a refresh (refreshes also run concurrently). Lower it to reduce peak memory (at the cost of slower refreshes). A host that starts rate-limiting (429/503, or refusing connections) is backed off adaptively per host, so the effective rate to that host can drop below what this implies |
 | `SOURCE_BUDGET` | (none) | Cap a page-scraping source's cam-page fetches per refresh: `name=pages,…`, e.g. `cxtvlive=120`, so a site that limits requests is crawled in slices (the rest of its pages serve from their records). An unknown name, a source that doesn't scrape pages, or a bad value logs a warning and that source keeps its default (uncapped, except windy's 3000) |
 | `SOURCE_INTERVAL_HOURS` | per source | Override sources' refresh intervals: `name=hours,…`, e.g. `skyline=48,explore=0.5` (names as in `/health`). An unknown name or bad value logs a warning and that source keeps its default |
 | `SEARCH_QUERY` | built-in webcam query | YouTube search terms (`\|`=OR, space=AND, `-`=exclude) |

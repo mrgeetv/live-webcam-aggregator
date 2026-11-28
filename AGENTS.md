@@ -124,13 +124,17 @@ The app is two phases, decoupled by the live catalogue (`app.LiveCatalogue`):
   genuinely need one. `_NEVER_A_STREAM_HOSTS` drops the same class of noise for
   analytics/consent iframes (googletagmanager) and the Waze traffic map that sit beside
   a page's real player, and a non-http(s) target (a consent placeholder's `about:blank`)
-  goes the same way. That denylist is ONLY for hosts serving no video at all — an embed
-  we simply can't play yet (ivideon, rtsp.me, angelcam) stays a `no-extractor` drop on
-  purpose, so the report keeps listing real gaps rather than hiding them. The ladder's
-  last-resort iframe fallback takes the page's first iframe that survives these checks
-  (its `src` entity-decoded, as an HTML attribute), never simply its first iframe: CMS
-  pages open `<body>` with GTM's `<noscript>` frame, and reading that one hides the
-  player below it.
+  goes the same way. That denylist is ONLY for hosts serving no video at all — an
+  embed we simply can't play yet (ivideon, rtsp.me, angelcam) stays a `no-extractor`
+  drop on purpose, so the report keeps listing real gaps rather than hiding them. The
+  ladder's last-resort iframe fallback takes the page's first iframe that survives these
+  checks (its `src` entity-decoded, as an HTML attribute), never simply its first
+  iframe: CMS pages open `<body>` with GTM's `<noscript>` frame, and reading that one
+  hides the player below it. A feratel embed, whatever its shape (`webtvfc.`,
+  `//webtv.`, `design=`/`lg=` params), becomes the feratel source's own
+  `webtv.feratel.com/webtv/?cam=<id>` (`base._canonical_target`, in the ladder and in
+  every base scraper's page step, so camscape's JSON-built ones too), so every
+  source's copy of a cam shares one liveness verdict.
 - **Add a source** — implement the `Source` protocol (`sources/base.py`): a `name`,
   an `interval_hours` (6 unless the site's cost or churn says otherwise: hourly for a
   single-call feed, daily for a crawl of thousands of pages), and
@@ -349,19 +353,27 @@ The app is two phases, decoupled by the live catalogue (`app.LiveCatalogue`):
   the resolver at zero delay — the site sheds load (429/503) and every shed response
   is a cam silently missing from the playlist, with the resolver phase (not the polite
   scrape) as the bigger offender. Every build-side `Fetcher` therefore shares a
-  reactive `fetch.HostPacer`: idle until a host sheds, then per-host spacing plus a
-  growing cooldown that gates the RETRY past the shedding window (that recovery is the
-  whole mechanism — a retry that fires straight back into the burst just loses the cam
-  twice), escalating to a fail-fast breaker (`host-backoff` outcome — on the SOURCE's
+  reactive `fetch.HostPacer`: idle until a host sheds (a 429/503, or a connect that
+  fails: dropped or refused, which is how feratel's player host blocks an IP; not a
+  read timeout, a reset, TLS or a lookup, and not a failed connect once the host has
+  answered since the last one, since a host failing some connects still serves the
+  rest and slowing down never cures that),
+  then per-host spacing plus a growing cooldown that gates the RETRY past the shedding
+  window (that recovery is the whole mechanism — a retry that fires straight back into
+  the burst just loses the cam twice), escalating to a fail-fast breaker (`host-backoff` outcome — on the SOURCE's
   log line for the scrape phase, on the cross-source `liveness` line for the
   resolver/probe phase) so a hard-blocked host costs minutes, not an unbounded
   build. Three scope rules that must survive refactors: serve-time fetchers stay
   UNPACED (a build-inflicted cooldown must not stall playback — hence the
   build/serve extractor-set split); `get_segment` is never
   paced; and yt-dlp/googleapiclient traffic doesn't pass through `Fetcher`, so the
-  pacer doesn't cover it. Because a fetch that recovers on its gated retry records
-  `ok`, the `pacing` penalty counters — not `http-503` counts — are the honest measure
-  of how hard a host is shedding. The pacer holds nothing while a thread waits
+  pacer doesn't cover it. A connect has its own short timeout (`fetch.CONNECT_TIMEOUT`)
+  inside the read timeout, so a host dropping connects costs seconds a request, not
+  the whole timeout, before the breaker opens. The resolver and probe fetchers serve
+  every running refresh at once, so their connection pools are sized to
+  `MAX_PARALLEL_SOURCES` × `SCRAPE_WORKERS`. Because a fetch that recovers on its gated
+  retry records `ok`, the `pacing` penalty counters — not `http-503` counts — are the
+  honest measure of how hard a host is shedding. The pacer holds nothing while a thread waits
   (sleep-only), which is why it may safely span the nested build pools.
 - **An expired token usually answers 200, not 404 — with an EMPTY playlist.** Handed a
   lapsed or bogus token, a CDN commonly returns a well-formed HLS document listing
@@ -667,8 +679,8 @@ The app is two phases, decoupled by the live catalogue (`app.LiveCatalogue`):
   but not sufficient — with the plain `Fetcher` discovery is a flat 403 and 0 cams — so the
   source is built with `impersonate=True` (`_source_fetcher("cxtvlive", impersonate=True)`
   in `app._build_sources`), fetching through the browser-fingerprint curl_cffi path shared with
-  wildlife-trusts. The `HostPacer` (429/503 only) does not back off on the
-  403, so a gated build just burns every fetch fast — a sudden `Nx http-403
+  wildlife-trusts. The `HostPacer` (429/503 and failed connects only) does not back
+  off on the 403, so a gated build just burns every fetch fast — a sudden `Nx http-403
   www.cxtvlive.com` on the source line is this gate, not a code fault.
 - resortcams.com (~100 US-Southeast cams): WP sitemap → pages with an **open** Wowza HLS
   (`stream.resortcams.com`) in static HTML; fully tokenless chain, plain `DirectHls`, no

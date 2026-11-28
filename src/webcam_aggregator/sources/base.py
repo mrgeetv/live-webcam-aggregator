@@ -241,6 +241,20 @@ def with_location(title: str, page_url: str, *, drop: str = "") -> str:
     return with_location_parts(title, _location_parts(page_url), drop=drop)
 
 
+def _canonical_target(target: str) -> str:
+    """Return one target per feratel cam, however its embed is shaped.
+
+    Every source's copy of a cam then shares one liveness verdict (keyed on the
+    target), and the feratel source's own `?cam=<id>` form is the one that resolves.
+    """
+    parts = urlsplit(target)
+    if on_host(target, "feratel.com") and parts.path.startswith("/webtv"):
+        cam = _CAM_PARAM.search(parts.query)
+        if cam:
+            return f"https://webtv.feratel.com/webtv/?cam={cam.group(1)}"
+    return target
+
+
 def extract_candidates(html: str, *, page_url: str, source: str) -> Iterator[Candidate]:
     """Yield the stream candidates embedded in a cam page's HTML.
 
@@ -287,7 +301,7 @@ def extract_candidates(html: str, *, page_url: str, source: str) -> Iterator[Can
         # iframes with paths). Resolve against the page rather than dropping them: a
         # relative player path is perfectly usable once absolute, and a target with no
         # host is useless to every extractor and unattributable in the diagnostics.
-        target = urljoin(page_url, raw_target)
+        target = _canonical_target(urljoin(page_url, raw_target))
         if _not_a_stream(target) or target in seen:
             continue
         seen.add(target)
@@ -429,7 +443,10 @@ class HtmlScraperSource[Ctx](ABC):
             category, ctx = self._page_meta(html, url)
             cams = [
                 replace(
-                    c, title=self._title_for(c, url, category, ctx), category=category
+                    c,
+                    title=self._title_for(c, url, category, ctx),
+                    category=category,
+                    target_url=_canonical_target(c.target_url),
                 )
                 for c in self._candidates(html, url)
             ]

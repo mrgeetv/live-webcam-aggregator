@@ -205,3 +205,14 @@ def test_camscape_unknown_tag_flagged_unmapped(
     # "Unmapped Category"
     assert cands[0].category == "drones"
     assert any("drones" in r.getMessage() for r in caplog.records)  # crawl-first log
+
+
+def test_a_camscape_feratel_stream_gets_the_shared_feratel_target() -> None:
+    cam = f"{_BASE}/webcam/ischgl/"
+    streams = (
+        '[{"name":"Idalp","url":'
+        '"https://webtvfc.feratel.com/webtv/?design=v5&pg=X&cam=5132&lg=en"}]'
+    )
+    pages = _site({cam: _cam_page(streams)})
+    (c,) = list(CamscapeSource(_FakeFetch(pages)).discover())
+    assert c.target_url == "https://webtv.feratel.com/webtv/?cam=5132"

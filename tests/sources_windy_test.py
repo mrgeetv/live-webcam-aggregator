@@ -38,7 +38,7 @@ _CAMS: list[dict[str, object]] = [
         "location": {"city": "Nowhere", "country": "Nowhere"},
     },
 ]
-_FERATEL = "https://webtv.feratel.com/webtv/?cam=5751&lg=en"
+_FERATEL = "https://webtv.feratel.com/webtv/?cam=5751"
 _MALIBU = "https://wzmedia.dot.ca.gov/D7/malibu.stream/playlist.m3u8"
 
 _PAD = "<!-- " + "x" * 300 + " -->"  # push live pages past the stub-size floor

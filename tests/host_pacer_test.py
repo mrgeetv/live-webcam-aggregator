@@ -15,6 +15,9 @@ from unittest.mock import patch
 
 import pytest
 import requests
+import urllib3.exceptions as u3
+from curl_cffi import requests as curl_requests
+from curl_cffi.const import CurlECode
 
 import webcam_aggregator.fetch as fetch_mod
 from webcam_aggregator.fetch import (
@@ -28,7 +31,7 @@ from webcam_aggregator.fetch import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Iterator
+    from collections.abc import Callable, Iterator
 
 
 class _FakeClock:
@@ -431,6 +434,152 @@ def test_retry_only_shedding_gives_dead_cams_one_attempt(
     with patch("webcam_aggregator.fetch.time.sleep"):
         assert f.get("https://cdn.example/busy.m3u8") is None
     assert calls[0] == 2  # shedding earns the post-cooldown retry
+
+
+def test_a_host_that_drops_every_connect_is_refused_fast(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # A host dropping our connects answers nothing a 429 counter could see.
+    _addrinfo(monkeypatch)
+    p, _clock, _sleeps = _make_pacer()
+    calls: list[object] = []
+
+    def _silent(_self: object, _url: str, **k: object) -> NoReturn:
+        calls.append(k["timeout"])
+        raise requests.ConnectTimeout
+
+    monkeypatch.setattr("requests.Session.get", _silent)
+    s = FetchStats()
+    f = Fetcher(delay=0.0, retries=1, stats=s, pacer=p)
+    with patch("webcam_aggregator.fetch.time.sleep"):
+        for _ in range(100):
+            assert f.get("https://dead.example/x") is None
+    outcomes = s.drain()["dead.example"]
+    assert outcomes["host-backoff"] > 80  # failing fast, no request made
+    assert len(calls) < 20
+    assert all(t == (fetch_mod.CONNECT_TIMEOUT, 20.0) for t in calls)
+
+
+def _refused() -> requests.ConnectionError:
+    why = u3.NewConnectionError(None, "Connection refused")  # pyright: ignore[reportArgumentType]
+    return requests.ConnectionError(u3.MaxRetryError(None, "/", why))  # pyright: ignore[reportArgumentType]
+
+
+def _unresolved() -> requests.ConnectionError:
+    # what our own DNS pin raises for a name outside it: no packet was sent
+    why = u3.NameResolutionError("h", None, OSError("pin"))  # pyright: ignore[reportArgumentType]
+    return requests.ConnectionError(u3.MaxRetryError(None, "/", why))  # pyright: ignore[reportArgumentType]
+
+
+def _curl(exc: curl_requests.exceptions.RequestException) -> requests.RequestException:
+    return fetch_mod._as_requests_error(exc, "GET", "https://h.example/")  # pyright: ignore[reportPrivateUsage]
+
+
+@pytest.mark.parametrize(
+    ("make", "strikes"),
+    [
+        (requests.ConnectTimeout, True),
+        (_refused, True),
+        (
+            lambda: _curl(
+                curl_requests.exceptions.Timeout(
+                    "Failed to perform, curl: (28) "
+                    "Connection timed out after 5001 milliseconds.",
+                    CurlECode.OPERATION_TIMEDOUT,
+                )
+            ),
+            True,
+        ),
+        (
+            lambda: _curl(
+                curl_requests.exceptions.ConnectionError(
+                    "Failed to connect to h.example port 443", CurlECode.COULDNT_CONNECT
+                )
+            ),
+            True,
+        ),
+        (_unresolved, False),
+        (requests.exceptions.SSLError, False),
+        (requests.ConnectionError, False),
+        (
+            lambda: _curl(
+                curl_requests.exceptions.Timeout(
+                    "Failed to perform, curl: (28) "
+                    "Operation timed out after 20000 milliseconds.",
+                    CurlECode.OPERATION_TIMEDOUT,
+                )
+            ),
+            False,
+        ),
+        (
+            lambda: _curl(
+                curl_requests.exceptions.ConnectionError(
+                    "Recv failure: Connection reset by peer", CurlECode.RECV_ERROR
+                )
+            ),
+            False,
+        ),
+    ],
+)
+def test_only_a_failed_connect_strikes_its_host(
+    monkeypatch: pytest.MonkeyPatch,
+    make: Callable[[], requests.RequestException],
+    strikes: bool,  # noqa: FBT001
+) -> None:
+    _addrinfo(monkeypatch)
+    p, _clock, _sleeps = _make_pacer()
+
+    def _fail(_self: object, _url: str, **_k: object) -> NoReturn:
+        raise make()
+
+    monkeypatch.setattr("requests.Session.get", _fail)
+    f = Fetcher(delay=0.0, retries=1, pacer=p)
+    with patch("webcam_aggregator.fetch.time.sleep"):
+        f.get("https://h.example/x")
+    assert ("h.example" in p.drain()) is strikes
+
+
+@pytest.mark.parametrize("status", [200, 404])
+def test_a_host_that_drops_some_connects_keeps_serving(
+    monkeypatch: pytest.MonkeyPatch, status: int
+) -> None:
+    # one bad A record of several, or a stall: answers in between mean it is alive
+    _addrinfo(monkeypatch)
+    p, _clock, _sleeps = _make_pacer()
+    n = [0]
+
+    def _flaky(_self: object, _url: str, **_k: object) -> _Resp:
+        n[0] += 1
+        if n[0] % 3 == 0:
+            raise requests.ConnectTimeout
+        return _Resp(status)  # any answer proves the host takes connections
+
+    monkeypatch.setattr("requests.Session.get", _flaky)
+    s = FetchStats()
+    f = Fetcher(delay=0.0, retries=1, stats=s, pacer=p)
+    with patch("webcam_aggregator.fetch.time.sleep"):
+        for _ in range(300):
+            f.get("https://cdn.example/x")
+    assert "host-backoff" not in s.drain()["cdn.example"]
+
+
+def test_a_read_timeout_never_strikes_its_host(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # one hung stream says nothing about the host's other streams
+    _addrinfo(monkeypatch)
+    p, _clock, _sleeps = _make_pacer()
+
+    def _hung(_self: object, _url: str, **_k: object) -> NoReturn:
+        raise requests.ReadTimeout
+
+    monkeypatch.setattr("requests.Session.get", _hung)
+    s = FetchStats()
+    f = Fetcher(delay=0.0, retries=1, stats=s, pacer=p)
+    with patch("webcam_aggregator.fetch.time.sleep"):
+        for _ in range(50):
+            f.get("https://cdn.example/dead.m3u8")
+    assert s.drain() == {"cdn.example": {"timeout": 50}}
 
 
 def test_get_segment_bypasses_the_pacer(monkeypatch: pytest.MonkeyPatch) -> None:
