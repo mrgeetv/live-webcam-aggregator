@@ -41,14 +41,15 @@ _LIST = (
 _STREAM = "https://webcams.windy.com/webcams/stream/{id}"
 _IFRAME = re.compile(r'<iframe[^<>]+src="([^"]+)"', re.IGNORECASE)
 
+_DAY = 86400
 # The corpus is far too big, and mostly off-air, to scan or probe every refresh. The
 # scan is the page cache's index, stored with each cam's title and read again once
 # due; the stream pages are its pages, fetched up to the budget, the rest serving
 # from their records. Coverage therefore RAMPS over the first days of refreshes.
-_INDEX_MAX_AGE = 7 * 86400
+_INDEX_MAX_AGE = 7 * _DAY
 # A scan that fell short (a call failed, the ceiling cut it, it shrank) is retried
 # this soon: sooner would rescan every refresh while the shortfall lasts.
-_INDEX_RETRY = 86400
+_INDEX_RETRY = _DAY
 # Hard ceiling on ONE enumeration pass's requests, so a dense corpus can never turn
 # the grid scan into a five-figure burst at node.windy.com; it leaves headroom past
 # the grid's own points for pagination without unbounding it.
@@ -188,6 +189,11 @@ class WindySource(HtmlScraperSource[None]):
         stored, due_at = self._pages.listing()
         if stored and due_at is not None and now < due_at <= now + _INDEX_MAX_AGE:
             self._listing = stored
+            log.info(
+                "windy: stored index of %d cams; rescan due in %.1f days",
+                len(stored),
+                (due_at - now) / _DAY,
+            )
         else:
             scan = self._scan()
             short = scan.shortfall(len(stored))
@@ -196,6 +202,11 @@ class WindySource(HtmlScraperSource[None]):
             wait = _INDEX_RETRY if short else _INDEX_MAX_AGE
             self._pages.save_listing(scan.titles, due_at=now + wait)
             self._listing = stored | scan.titles if short else scan.titles
+            log.info(
+                "windy: grid scan listed %d cams; due again in %.1f days",
+                len(scan.titles),
+                wait / _DAY,
+            )
         return dict.fromkeys(sorted(self._listing, key=_cam_id))
 
     @override

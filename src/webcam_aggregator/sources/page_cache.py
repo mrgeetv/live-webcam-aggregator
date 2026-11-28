@@ -376,6 +376,16 @@ class PageCache:
         settled = r.finish()
         for url, cams in held:
             yield from settled[url] if cams is None else cams
+        stopped = f", {r.skipped} left by the early stop" if r.skipped else ""
+        log.info(
+            "%s: %d pages listed — %d fetched, %d not due, %d due but over budget%s",
+            self.source,
+            len(index),
+            r.fetched,
+            len(index) - r.wanted,
+            r.wanted - len(selected),
+            stopped,
+        )
         if self._unsaved:
             log.warning(
                 "store: %d of %s's page-record writes not saved, carrying on in memory",
@@ -490,8 +500,10 @@ class _Crawl:
     _records: dict[str, _Record]
     _empty: list[str]
     _telling: list[bool]
-    _fetched: int
-    _skipped: int
+    fetched: int
+    skipped: int
+    # Pages new or due this refresh, budget aside.
+    wanted: int
 
     def __init__(
         self,
@@ -512,8 +524,9 @@ class _Crawl:
         self.reused = {}
         self._empty = []  # pages that answered with no cams, for `finish`
         self._telling = []
-        self._fetched = 0
-        self._skipped = 0
+        self.fetched = 0
+        self.skipped = 0
+        self.wanted = 0
         self._read_index(complete=complete)
 
     def _read_index(self, *, complete: bool) -> None:
@@ -570,6 +583,7 @@ class _Crawl:
             key=lambda u: self._records[u].fetched_at or 0,
         )
         order = sorted(new + due, key=lambda u: not failed(u))
+        self.wanted = len(order)
         return set(order if budget is None else order[:budget])
 
     def _is_due(self, rec: _Record) -> bool:
@@ -618,9 +632,9 @@ class _Crawl:
         whether the site still shows cams.
         """
         if s is None:  # the refresh stopped fetching before this page
-            self._skipped += 1
+            self.skipped += 1
             return self.reuse(url)
-        self._fetched += 1
+        self.fetched += 1
         own = s.outcomes[0] if s.outcomes else _FAILED
         # The page's own fetch decides; an extra hop's 404/410 is an answer (that
         # embed is gone), not a failure, and the page keeps the cams it still has.
@@ -695,16 +709,16 @@ class _Crawl:
                 doubted,
             )
         refused = self._cache.recent_refused
-        if self._skipped:
+        if self.skipped:
             log.warning(
                 "%s: stopped fetching after %d pages, most of the last %d refused "
                 "(blocked?); %d pages not fetched serve their records, if any",
                 name,
-                self._fetched,
+                self.fetched,
                 len(refused),
-                self._skipped,
+                self.skipped,
             )
-        elif self._fetched and self._cache.refused_streak >= _REFUSED_WARN_STREAK:
+        elif self.fetched and self._cache.refused_streak >= _REFUSED_WARN_STREAK:
             log.warning(
                 "%s: the last %d fresh fetches were all refused (blocked?)",
                 name,

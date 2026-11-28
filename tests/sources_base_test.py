@@ -1,4 +1,5 @@
 import contextlib
+import logging
 import threading
 from dataclasses import replace
 from functools import partial
@@ -640,6 +641,26 @@ def test_the_budget_takes_new_pages_then_the_longest_due(tmp_path: Path) -> None
 
     assert _refresh(src) == [_target(i) for i in range(4)]  # b from its record
     assert sorted(site.fetched) == [a, c, d]
+
+
+def test_a_refresh_says_how_many_pages_it_fetched_and_why_it_left_the_rest(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    db, clock, site = tmp_path / "s.db", _Clock(), _Site(_pages(5))
+    a, b, c, d, e = list(site.bodies)
+    _refresh(_cached(site, [a, b, c], db, clock))
+    clock.now += _DAY
+    _refresh(_cached(site, [a, b, c, d], db, clock))
+    clock.now += 6.5 * _DAY  # a, b and c are due, d is not
+    src = _cached(site, [a, b, c, d, e], db, clock)
+    src.budget = 2
+    caplog.set_level(logging.INFO)
+
+    _refresh(src)
+
+    assert "stub: 5 pages listed — 2 fetched, 1 not due, 2 due but over budget" in (
+        caplog.text
+    )
 
 
 def test_a_bumped_record_version_refetches_pages_while_old_records_serve(

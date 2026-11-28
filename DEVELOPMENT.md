@@ -382,8 +382,16 @@ days), evicted (a reused record whose cam failed liveness as `dead-manifest` or
 `resolve-failed`) or made by an older `record_version`; the rest serve from their
 records. A reused page whose cams are all `yt-offline` is due again within a day. So
 after the first refresh a source's `fetched` counts are a fraction of its page count,
-and that's normal. Guards stop a block emptying the records, each logging a `WARNING`
-on the source:
+and that's normal. Each refresh says where its pages went at `INFO` (pages over the
+budget wait for a later refresh; an early stop, below, adds its count), and windy
+says whether it rescanned its grid or reused the stored index:
+
+```text
+skyline: 6000 pages listed — 412 fetched, 5588 not due, 0 due but over budget
+windy: stored index of 41230 cams; rescan due in 4.2 days
+```
+
+Guards stop a block emptying the records, each logging a `WARNING` on the source:
 
 ```text
 skyline: 12 fetched pages came back empty while no page showed cams; a soft block? keeping their records

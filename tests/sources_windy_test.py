@@ -1,4 +1,5 @@
 import json
+import logging
 import re
 from typing import TYPE_CHECKING, override
 
@@ -135,6 +136,20 @@ def test_windy_restart_reuses_the_stored_index_and_records(tmp_path: Path) -> No
     assert _targets(_windy(fetch, db, clock)) == {_FERATEL, _MALIBU}
     assert fetch.list_fetches == 0
     assert fetch.stream_fetches == []
+
+
+def test_windy_says_whether_it_scanned_the_grid_or_reused_its_index(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    db, clock = tmp_path / "s.db", _Clock()
+    caplog.set_level(logging.INFO)
+    _targets(_windy(_FakeFetch(), db, clock))
+    assert "windy: grid scan listed 3 cams; due again in 7.0 days" in caplog.text
+
+    caplog.clear()
+    clock.now += _DAY
+    _targets(_windy(_FakeFetch(), db, clock))
+    assert "windy: stored index of 3 cams; rescan due in 6.0 days" in caplog.text
 
 
 def test_windy_refetches_every_stream_page_once_due(tmp_path: Path) -> None:
