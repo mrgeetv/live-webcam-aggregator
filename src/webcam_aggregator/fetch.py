@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import io
 import ipaddress
 import logging
@@ -27,7 +28,7 @@ from requests.structures import CaseInsensitiveDict
 from webcam_aggregator.hosts import on_host
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Iterator
+    from collections.abc import Callable, Generator, Iterator
 
 log = logging.getLogger("webcam-aggregator.fetch")
 
@@ -339,7 +340,7 @@ class _ImpersonatingSession:
         self,
         url: str,
         *,
-        timeout: float,
+        timeout: float | tuple[float, float],
         stream: bool = True,
         allow_redirects: bool = False,
         headers: dict[str, str] | None = None,
@@ -360,7 +361,7 @@ class _ImpersonatingSession:
         *,
         data: bytes,
         headers: dict[str, str],
-        timeout: float,
+        timeout: float | tuple[float, float],
         stream: bool = True,
         allow_redirects: bool = False,
     ) -> requests.Response:
@@ -379,7 +380,7 @@ class _ImpersonatingSession:
         method: Literal["GET", "POST"],
         url: str,
         *,
-        timeout: float,
+        timeout: float | tuple[float, float],
         headers: dict[str, str],
         data: bytes | None,
         allow_redirects: bool,
@@ -464,6 +465,8 @@ def _as_requests_error(
     Timeout is checked first, as in `_classify`: curl_cffi's ConnectTimeout is both.
     """
     request = requests.Request(method, url)
+    if isinstance(exc, curl_requests.exceptions.ConnectTimeout):
+        return requests.ConnectTimeout(str(exc), request=request)
     if isinstance(exc, curl_requests.exceptions.Timeout):
         return requests.Timeout(str(exc), request=request)
     return requests.ConnectionError(str(exc), request=request)
@@ -608,6 +611,14 @@ _PACE_MAX_WAIT = 30.0  # never queue a request longer than this — refuse inste
 _PACE_MAX_HOSTS = 1024  # host names come from scraped HTML — bound them
 _SHEDDING_STATUSES = (429, 503)  # the responses that mean "you, specifically: slower"
 _SHEDDING_OUTCOMES = tuple(f"http-{c}" for c in _SHEDDING_STATUSES)
+# A host that stops taking connections (dropped connects, refused ones) is shedding
+# too, just silently: those failures strike the pacer like a 429, so its breaker
+# trips instead of every worker waiting out the timeout per request. A read timeout
+# does not count: a host that hangs on one dead stream may still serve the rest.
+_SILENT = requests.ConnectionError  # ConnectTimeout included
+# Seconds to connect, separate from the read timeout: a dropped connect costs this,
+# not the whole timeout.
+CONNECT_TIMEOUT = 5.0
 
 
 def _retry_after_seconds(value: str | None) -> float | None:
@@ -881,6 +892,7 @@ class Fetcher:
         retry_only_shedding: bool = False,
         keep_cookies: bool = True,
         impersonate: bool = False,
+        pool_size: int = SCRAPE_WORKERS,
     ) -> None:
         """Configure politeness, retries, size cap, stats, pacing, cookies, transport.
 
@@ -888,7 +900,8 @@ class Fetcher:
         fetch and `byte_cap` the body size limit. `stats` records outcomes; `pacer`
         spaces hosts that shed load (None = unpaced). `retry_only_shedding` limits
         retries to 429/503. `keep_cookies=False` drops cookies, and `impersonate` sends
-        through a browser's TLS/HTTP2 fingerprint.
+        through a browser's TLS/HTTP2 fingerprint. `pool_size` is the connections kept
+        per host: the most threads that fetch through this Fetcher at once.
         """
         self._delay = delay
         self._retries = retries
@@ -913,11 +926,10 @@ class Fetcher:
         session.headers["User-Agent"] = UA
         if not keep_cookies:
             session.cookies.set_policy(DefaultCookiePolicy(allowed_domains=[]))
-        # Size the connection pool to the worker count so concurrent fetches to one host
-        # reuse connections instead of churning (urllib3 "Connection pool is full").
-        adapter = HTTPAdapter(
-            pool_connections=SCRAPE_WORKERS, pool_maxsize=SCRAPE_WORKERS
-        )
+        # Size the connection pool to the threads sharing this Fetcher, so concurrent
+        # fetches to one host reuse connections instead of churning (urllib3
+        # "Connection pool is full").
+        adapter = HTTPAdapter(pool_connections=pool_size, pool_maxsize=pool_size)
         session.mount("https://", adapter)
         session.mount("http://", adapter)
         self._session = session
@@ -994,13 +1006,14 @@ class Fetcher:
                 raise _FetchError(reason, host=host)
             # Fresh per-call session pinned to the validated IP (thread-safe).
             with _PinDNS(host, ip):
-                resp = self._session.get(
-                    current,
-                    timeout=timeout,
-                    stream=True,
-                    allow_redirects=False,
-                    headers=_referer_for(current),
-                )
+                with self._silence_strikes(host, gen):
+                    resp = self._session.get(
+                        current,
+                        timeout=(CONNECT_TIMEOUT, timeout),
+                        stream=True,
+                        allow_redirects=False,
+                        headers=_referer_for(current),
+                    )
                 if resp.is_redirect or resp.is_permanent_redirect:
                     location = resp.headers.get("Location")
                     resp.close()
@@ -1028,11 +1041,29 @@ class Fetcher:
         The WARNINGs fire once per breaker trip / oversized Retry-After, not per refused
         request — refusals themselves are counted as host-backoff outcomes in the stats.
         """
-        if self._pacer is None or resp.status_code not in _SHEDDING_STATUSES:
+        if resp.status_code not in _SHEDDING_STATUSES:
             return
-        strikes, window, escalated = self._pacer.penalise(
-            host, gen, _retry_after_seconds(resp.headers.get("Retry-After"))
+        self._strike(
+            host,
+            gen,
+            _retry_after_seconds(resp.headers.get("Retry-After")),
+            f"http-{resp.status_code}",
         )
+
+    @contextlib.contextmanager
+    def _silence_strikes(self, host: str, gen: int) -> Generator[None]:
+        """Strike `host` when the request in this block gets no answer at all."""
+        try:
+            yield
+        except _SILENT:
+            self._strike(host, gen, None, "no answer")
+            raise
+
+    def _strike(self, host: str, gen: int, retry_after: float | None, why: str) -> None:
+        """Penalise `host` in the pacer, if any, and log outside its lock."""
+        if self._pacer is None:
+            return
+        strikes, window, escalated = self._pacer.penalise(host, gen, retry_after)
         if escalated and strikes == _PACE_BREAK_AT:
             # == not >=: failing breaker probes sit at the cap (BREAK_AT + 1) and
             # would otherwise re-log this for the whole outage. Only the 7 -> 8
@@ -1054,7 +1085,7 @@ class Fetcher:
                 window,
             )
         else:
-            log.debug("%s: http-%d — backing off %.1fs", host, resp.status_code, window)
+            log.debug("%s: %s — backing off %.1fs", host, why, window)
 
     def get_segment(
         self, url: str, range_header: str | None = None
@@ -1129,12 +1160,12 @@ class Fetcher:
                 outcome = reason
                 break
             try:
-                with _PinDNS(host, ip):
+                with _PinDNS(host, ip), self._silence_strikes(host, gen):
                     resp = self._session.post(
                         url,
                         data=body,
                         headers=post_headers,
-                        timeout=timeout,
+                        timeout=(CONNECT_TIMEOUT, timeout),
                         stream=True,
                         allow_redirects=False,
                     )

@@ -42,6 +42,7 @@ from webcam_aggregator.extractors.ytdlp import YtDlpExtractor
 from webcam_aggregator.fetch import (
     MANIFEST_MAX_BYTES,
     NO_ANSWER,
+    SCRAPE_WORKERS,
     Fetcher,
     FetcherPostProtocol,
     FetchStats,
@@ -615,7 +616,7 @@ def source_status_for(scheduler: Scheduler, now: float) -> dict[str, Any]:
 
 
 def _build_resolvers(
-    pacer: HostPacer,
+    pacer: HostPacer, *, refreshes: int
 ) -> tuple[ResolveCache, Callable[[str, str], Resolved], FetchStats]:
     """Build the serve-time resolve cache and the build-time resolve, from one factory.
 
@@ -628,7 +629,14 @@ def _build_resolvers(
     # request, which holds a ResolveCache per-entry lock while resolving).
     serve_fetcher = Fetcher(delay=0.0, retries=2)
     resolver_stats = FetchStats()
-    build_fetcher = Fetcher(delay=0.0, retries=2, stats=resolver_stats, pacer=pacer)
+    # Every running refresh's liveness workers resolve through this one Fetcher.
+    build_fetcher = Fetcher(
+        delay=0.0,
+        retries=2,
+        stats=resolver_stats,
+        pacer=pacer,
+        pool_size=refreshes * SCRAPE_WORKERS,
+    )
     ytdlp = YtDlpExtractor()  # stateless, shared across both sets
     direct = DirectHls()
 
@@ -892,7 +900,9 @@ def build_app(cfg: config.Config, db_path: Path = DB_PATH) -> App:
     # is spaced and its retries are gated past the shedding window so they succeed
     # instead of re-entering the burst. Serve-side fetchers stay unpaced.
     pacer = HostPacer()
-    cache, resolve_build, resolver_stats = _build_resolvers(pacer)
+    cache, resolve_build, resolver_stats = _build_resolvers(
+        pacer, refreshes=cfg.max_parallel_sources
+    )
     yt_source = _youtube_source(cfg)
     store = open_store(db_path)
     active_sources, source_stats = _build_sources(
@@ -911,6 +921,7 @@ def build_app(cfg: config.Config, db_path: Path = DB_PATH) -> App:
         stats=probe_stats,
         pacer=pacer,
         retry_only_shedding=True,
+        pool_size=cfg.max_parallel_sources * SCRAPE_WORKERS,
     )
 
     def drain_source_stats(name: str) -> dict[str, dict[str, int]]:

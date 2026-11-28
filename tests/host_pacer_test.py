@@ -433,6 +433,49 @@ def test_retry_only_shedding_gives_dead_cams_one_attempt(
     assert calls[0] == 2  # shedding earns the post-cooldown retry
 
 
+def test_a_host_that_never_answers_trips_the_breaker(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # A host dropping our connects answers nothing a 429 counter could see.
+    _addrinfo(monkeypatch)
+    p, _clock, _sleeps = _make_pacer()
+    calls: list[object] = []
+
+    def _silent(_self: object, _url: str, **k: object) -> NoReturn:
+        calls.append(k["timeout"])
+        raise requests.ConnectTimeout
+
+    monkeypatch.setattr("requests.Session.get", _silent)
+    s = FetchStats()
+    f = Fetcher(delay=0.0, retries=1, stats=s, pacer=p)
+    with patch("webcam_aggregator.fetch.time.sleep"):
+        for _ in range(100):
+            assert f.get("https://dead.example/x") is None
+    outcomes = s.drain()["dead.example"]
+    assert outcomes["host-backoff"] > 80  # failing fast, no request made
+    assert len(calls) < 20
+    assert all(t == (fetch_mod.CONNECT_TIMEOUT, 20.0) for t in calls)
+
+
+def test_a_read_timeout_never_strikes_its_host(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # one hung stream says nothing about the host's other streams
+    _addrinfo(monkeypatch)
+    p, _clock, _sleeps = _make_pacer()
+
+    def _hung(_self: object, _url: str, **_k: object) -> NoReturn:
+        raise requests.ReadTimeout
+
+    monkeypatch.setattr("requests.Session.get", _hung)
+    s = FetchStats()
+    f = Fetcher(delay=0.0, retries=1, stats=s, pacer=p)
+    with patch("webcam_aggregator.fetch.time.sleep"):
+        for _ in range(50):
+            f.get("https://cdn.example/dead.m3u8")
+    assert s.drain() == {"cdn.example": {"timeout": 50}}
+
+
 def test_get_segment_bypasses_the_pacer(monkeypatch: pytest.MonkeyPatch) -> None:
     """Serve hot path: even a tripped breaker must not touch segment relay."""
     _addrinfo(monkeypatch)

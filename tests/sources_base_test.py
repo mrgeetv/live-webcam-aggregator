@@ -409,6 +409,21 @@ def test_a_traffic_map_iframe_is_not_a_candidate() -> None:
     assert cands == []
 
 
+@pytest.mark.parametrize(
+    "embed",
+    [
+        "https://webtvfc.feratel.com/webtv/?design=v3&amp;pg=20F5&amp;cam=5030",
+        "//webtv.feratel.com/webtv/?design=v5&amp;sound=muted&amp;cam=5030",
+        "https://webtv.feratel.com/webtv/?cam=5030&amp;lg=en",
+    ],
+)
+def test_every_feratel_embed_of_a_cam_becomes_one_target(embed: str) -> None:
+    # one target per cam, so every source's copy shares one liveness check
+    html = f'<iframe src="{embed}"></iframe>'
+    (c,) = extract_candidates(html, page_url="https://x.example/cam", source="s")
+    assert c.target_url == "https://webtv.feratel.com/webtv/?cam=5030"
+
+
 def test_the_fallback_iframe_is_read_as_an_html_attribute() -> None:
     """The walk skips a leading still image and resolves a relative player path.
 

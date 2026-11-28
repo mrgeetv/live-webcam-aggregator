@@ -124,7 +124,10 @@ The app is two phases, decoupled by the live catalogue (`app.LiveCatalogue`):
   genuinely need one. `_NEVER_A_STREAM_HOSTS` drops the same class of noise for
   analytics/consent iframes (googletagmanager) and the Waze traffic map that sit beside
   a page's real player, and a non-http(s) target (a consent placeholder's `about:blank`)
-  goes the same way. That denylist is ONLY for hosts serving no video at all — an embed
+  goes the same way. A feratel embed, whatever its shape (`webtvfc.`, `//webtv.`,
+  `design=`/`lg=` params), becomes the feratel source's own
+  `webtv.feratel.com/webtv/?cam=<id>`, so every source's copy of a cam shares one
+  liveness verdict. That denylist is ONLY for hosts serving no video at all — an embed
   we simply can't play yet (ivideon, rtsp.me, angelcam) stays a `no-extractor` drop on
   purpose, so the report keeps listing real gaps rather than hiding them. The ladder's
   last-resort iframe fallback takes the page's first iframe that survives these checks
@@ -349,19 +352,25 @@ The app is two phases, decoupled by the live catalogue (`app.LiveCatalogue`):
   the resolver at zero delay — the site sheds load (429/503) and every shed response
   is a cam silently missing from the playlist, with the resolver phase (not the polite
   scrape) as the bigger offender. Every build-side `Fetcher` therefore shares a
-  reactive `fetch.HostPacer`: idle until a host sheds, then per-host spacing plus a
-  growing cooldown that gates the RETRY past the shedding window (that recovery is the
-  whole mechanism — a retry that fires straight back into the burst just loses the cam
-  twice), escalating to a fail-fast breaker (`host-backoff` outcome — on the SOURCE's
+  reactive `fetch.HostPacer`: idle until a host sheds (a 429/503, or a connect that
+  fails: dropped or refused, which is how feratel's player host blocks an IP; a read
+  timeout doesn't count, since one hung stream says nothing about its host's others),
+  then per-host spacing plus a growing cooldown that gates the RETRY past the shedding
+  window (that recovery is the whole mechanism — a retry that fires straight back into
+  the burst just loses the cam twice), escalating to a fail-fast breaker (`host-backoff` outcome — on the SOURCE's
   log line for the scrape phase, on the cross-source `liveness` line for the
   resolver/probe phase) so a hard-blocked host costs minutes, not an unbounded
   build. Three scope rules that must survive refactors: serve-time fetchers stay
   UNPACED (a build-inflicted cooldown must not stall playback — hence the
   build/serve extractor-set split); `get_segment` is never
   paced; and yt-dlp/googleapiclient traffic doesn't pass through `Fetcher`, so the
-  pacer doesn't cover it. Because a fetch that recovers on its gated retry records
-  `ok`, the `pacing` penalty counters — not `http-503` counts — are the honest measure
-  of how hard a host is shedding. The pacer holds nothing while a thread waits
+  pacer doesn't cover it. A connect has its own short timeout (`fetch.CONNECT_TIMEOUT`)
+  inside the read timeout, so a host dropping connects costs seconds a request, not
+  the whole timeout, before the breaker opens. The resolver and probe fetchers serve
+  every running refresh at once, so their connection pools are sized to
+  `MAX_PARALLEL_SOURCES` × `SCRAPE_WORKERS`. Because a fetch that recovers on its gated
+  retry records `ok`, the `pacing` penalty counters — not `http-503` counts — are the
+  honest measure of how hard a host is shedding. The pacer holds nothing while a thread waits
   (sleep-only), which is why it may safely span the nested build pools.
 - **An expired token usually answers 200, not 404 — with an EMPTY playlist.** Handed a
   lapsed or bogus token, a CDN commonly returns a well-formed HLS document listing

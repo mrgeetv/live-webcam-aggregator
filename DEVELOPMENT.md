@@ -500,7 +500,8 @@ re-selecting the cam fixes it. Under a leash that only buys another short play.
 
 Every build-side fetcher (the source scrapers, the liveness resolver, the manifest
 probe) shares one reactive per-host pacer. It does nothing until a host answers
-**429/503**; from then on requests to that host are spaced (halving the rate per
+**429/503**, or stops taking connections (a connect that is refused or never
+completes: connects time out after 5s, inside the 20s read timeout); from then on requests to that host are spaced (halving the rate per
 consecutive shedding episode) and retries are gated past a growing cooldown window,
 so a rate-limited fetch usually **succeeds on its retry** instead of firing straight
 back into the burst and losing the cam. Sustained shedding escalates: once a wait
