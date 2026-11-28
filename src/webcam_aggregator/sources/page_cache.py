@@ -224,6 +224,54 @@ class PageCache:
         ):
             self._unsaved += 1
 
+    def listing(self) -> tuple[dict[str, str], int | None]:
+        """Return the stored index (page URL -> its listed title) and when it is due.
+
+        For a source whose index costs too much to read every refresh: it reads it
+        again once it is due, and hands `crawl` this one meanwhile.
+        """
+        if self._store is None:
+            return {}, None
+        rows = self._store.read(
+            "SELECT page_url, listed_title FROM page WHERE source = ?", (self.source,)
+        )
+        due = self._store.read(
+            "SELECT due_at FROM page_index WHERE source = ?", (self.source,)
+        )
+        # An unreadable listing reads as none: the source reads its index afresh.
+        return {u: t or "" for u, t in rows or []}, due[0][0] if due else None
+
+    def save_listing(self, titles: Mapping[str, str], *, due_at: int) -> None:
+        """Store an index read's pages and titles, and when to read it again.
+
+        The due time is saved only once every page is, so a failed write leaves the
+        index due rather than marking a partial one read.
+        """
+        unsaved = self._unsaved
+        rows = list(titles.items())
+        for i in range(0, len(rows), _CHUNK_ROWS):
+            chunk = rows[i : i + _CHUNK_ROWS]
+
+            def write(tx: Tx, chunk: list[tuple[str, str]] = chunk) -> None:
+                tx.executemany(
+                    "INSERT INTO page (source, page_url, listed_title) "
+                    "VALUES (?, ?, ?) ON CONFLICT (source, page_url) DO UPDATE SET "
+                    "listed_title = excluded.listed_title",
+                    ((self.source, u, t) for u, t in chunk),
+                )
+
+            self._write("page listing", write)
+        if self._unsaved == unsaved:
+
+            def stamp(tx: Tx) -> None:
+                tx.execute(
+                    "INSERT INTO page_index (source, due_at) VALUES (?, ?) "
+                    "ON CONFLICT (source) DO UPDATE SET due_at = excluded.due_at",
+                    (self.source, due_at),
+                )
+
+            self._write("page listing", stamp)
+
     def save_index(self, listed: list[str], missing: list[str]) -> None:
         """Add the pages new to the index, and delete the rows of those it dropped."""
         rows = [(u, True) for u in listed] + [(u, False) for u in missing]

@@ -150,7 +150,9 @@ The app is two phases, decoupled by the live catalogue (`app.LiveCatalogue`):
   built in `_page_urls`). A stream on several pages is yielded once per page, and
   `dedupe()` merges the copies by the same rule it applies across sources; the base
   never drops them itself. **The page cache comes free from the base**
-  (`sources/page_cache.py`): the index is read every refresh, but a page is fetched
+  (`sources/page_cache.py`): the index is read every refresh (windy's grid scan, too
+  costly for that, is stored through `PageCache.listing`/`save_listing` and read again
+  only when due), but a page is fetched
   only when it has no record (new, evicted, or listed with a `<lastmod>` newer than
   its record: return a `{url: lastmod}` dict from `_page_urls`, via
   `base.sitemap_lastmods`, when the index carries one) or its record is due (after a
@@ -185,7 +187,7 @@ The app is two phases, decoupled by the live catalogue (`app.LiveCatalogue`):
   and one under half its last size drops nothing until it stays that small a second
   refresh. A failed store read crawls as if there were no records and writes none.
   Sources off the base stay uncached: the API-fed ones (explore,
-  earthcam, shareju, livespotting, youtube-api), windy with its own rotation, and
+  earthcam, shareju, livespotting, youtube-api) and
   wildlife-trusts, which names a cam by comparing several pages. Any other fetch map whose results are page bodies (a
   source's own `discover()`, or an index crawl in `_page_urls`) goes through
   `fetch.thread_imap` (an ordered stream with a bounded buffer), not `thread_map`,
@@ -776,15 +778,18 @@ The app is two phases, decoupled by the live catalogue (`app.LiveCatalogue`):
   on its stream page (`webcams.windy.com/webcams/stream/<id>`: ~170-byte stub = not
   live, else a static wrapper with ONE entity-encoded iframe = the original provider's
   embed, ~85% servable by existing extractors and dedup-keyed by the shared predisc
-  rules). One refresh can't probe 65k pages politely, so `WindySource` keeps state
-  across refreshes (sources live for the process lifetime) and spends a ~9k-request
-  budget per refresh (which is why it stays on the 6h interval: a shorter one
-  multiplies its load): known-live re-probed first, the rest in rotating slices — coverage
-  RAMPS over ~2 days and resets after a restart; growing counts are normal, not an
-  outage. The store restores windy's guard count but not that in-process state, so
-  the first refreshes after a restart read as a collapse: the guard holds the restored
-  set once, then accepts the ramp, and windy's share of the playlist shrinks until it
-  regrows. The API is internal and unversioned: if windy gates it, the per-source
+  rules). One refresh can't scan and probe 65k pages politely, so windy is on the page
+  cache with the grid scan as its index: the scan is stored as `page` rows with each
+  cam's `listed_title`, and read again only once `page_index.due_at` passes (outside
+  the page budget); the stream pages are the pages, an off-air stub an empty record,
+  fetched up to a 3000 budget per refresh (every 2h, so ~36k stream pages a day).
+  Coverage RAMPS over the first days and carries across a restart; growing counts are
+  normal, not an outage. A complete scan is due again in 7 days and drops the cams it
+  no longer lists. One that fell short (a failed list call, the request ceiling, or
+  under half the stored index, the cache's index-loss rule) WARNs, adds its cams to the
+  stored index and is due again in a day: a pacer breaker tripping mid-scan must not
+  leave windy on a partial index for a week, nor a lasting shortfall rescan every
+  refresh. The API is internal and unversioned: if windy gates it, the per-source
   stats/status seam is what will say so.
 
 **The store** (`store.py`) is a SQLite file at the hard-coded `/data/webcam-aggregator.db`

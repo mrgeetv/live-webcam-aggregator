@@ -758,7 +758,7 @@ def _build_sources(
             ),
             SharejuSource(_source_fetcher("shareju")),
             TomarigiSource(_source_fetcher("tomarigi"), pages=_pages("tomarigi")),
-            WindySource(_source_fetcher("windy")),
+            WindySource(_source_fetcher("windy"), pages=_pages("windy")),
         )
         if s is not None
     ]

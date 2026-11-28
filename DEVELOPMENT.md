@@ -60,7 +60,7 @@ Configure these in your `.env` file or pass directly to docker-compose.
 | `PROXY_YOUTUBE` | `false` | `true` proxies YouTube through the server (survives the ~6h token expiry, trims DVR to the live edge); `false` (default) redirects players direct to YouTube (lower latency, stops at token expiry; a player retrying a stream that failed gets a freshly resolved one) |
 | `PUBLIC_BASE_URL` | `http://localhost:8000` | Base URL used in playlist and manifest links |
 | `SCRAPE_WORKERS` | `min(16, cpu×4)` | Per-source concurrency for scraping + liveness; refreshes also run in parallel, so peak concurrency ≈ this × the number running at once. A host answering 429/503 is backed off adaptively (see *Per-host pacing*), so the effective rate to that host can drop below what this implies |
-| `SOURCE_BUDGET` | (none) | `name=pages,…` caps on a page-scraping source's fresh cam-page fetches per refresh (its `budget`, uncapped by default); an unknown name, a source off the page cache, or a bad value warns and that source keeps its default |
+| `SOURCE_BUDGET` | (none) | `name=pages,…` caps on a page-scraping source's fresh cam-page fetches per refresh (its `budget`, uncapped by default except windy's 3000); an unknown name, a source off the page cache, or a bad value warns and that source keeps its default |
 | `SOURCE_INTERVAL_HOURS` | per source | `name=hours,…` overrides of each source's refresh interval (its `interval_hours`); an unknown name or bad value warns and that source keeps its default |
 | `SEARCH_QUERY` | built-in webcam query | YouTube search terms (`\|`=OR, space=AND, `-`=exclude) |
 | `YOUTUBE_API_KEY` | (required) | YouTube Data API v3 key |
