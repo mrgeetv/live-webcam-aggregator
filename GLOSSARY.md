@@ -29,7 +29,7 @@ A source's list of its cam pages (a sitemap, a listing page, a feed, windy's gri
 _Avoid_: corpus, sitemap (one kind of index), catalogue (that is the merged output)
 
 **Page record**:
-What a source learned from one cam page: the cams on it, or that it has none.
+What a source learned from one cam page itself: the cams on it, or that it has none. What the index says about the page is applied afresh each refresh, never stored in the record.
 _Avoid_: cache entry, cached page (the page itself is never kept)
 
 **Kept set**:

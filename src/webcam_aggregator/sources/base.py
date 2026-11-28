@@ -11,6 +11,7 @@ from html.entities import html5
 from typing import TYPE_CHECKING, Protocol
 from urllib.parse import unquote, urljoin, urlsplit
 
+from webcam_aggregator.fetch import OK
 from webcam_aggregator.hosts import on_host
 from webcam_aggregator.models import Candidate
 from webcam_aggregator.sources.page_cache import PageCache, Step, StepFetch
@@ -327,6 +328,11 @@ def newest(a: int | None, b: int | None) -> int | None:
     return b if a is None else a if b is None else max(a, b)
 
 
+# The version of what the base's own parsing yields (the extraction ladder, the
+# page step); with each source's `record_version`, it says which records are stale.
+RECORD_VERSION = 1
+
+
 class HtmlScraperSource[Ctx](ABC):
     """Shared crawl loop for HTML scraper sources.
 
@@ -348,6 +354,9 @@ class HtmlScraperSource[Ctx](ABC):
     # How long a page record serves before the page is due again (each record is due
     # after a random 50-100% of it, so a big crawl spreads over the days).
     max_age_days: float = 7
+    # Bump when a change alters what this source's pages yield (cams, titles,
+    # categories, targets, keys), so its page records are fetched afresh.
+    record_version: int = 1
     _fetch: StepFetch
     _pages: PageCache
 
@@ -386,6 +395,16 @@ class HtmlScraperSource[Ctx](ABC):
     ) -> str:
         """Display title for one candidate, given its page's category + context."""
 
+    def _listed(self, cam: Candidate) -> Candidate:
+        """Apply what this refresh's index says about a cam's page to the cam.
+
+        Runs on every cam as it leaves the crawl, fetched afresh or from its page
+        record, so a category, name or place the index gives is never frozen into a
+        record: `_page_meta` and `_title_for` say only what the page itself says.
+        Defaults to the cam unchanged.
+        """
+        return cam
+
     def _candidates(self, html: str, url: str) -> Iterable[Candidate]:
         """Extract the candidates from one page.
 
@@ -418,19 +437,23 @@ class HtmlScraperSource[Ctx](ABC):
         records. A stream on several pages comes out once per page; `dedup.dedupe`
         merges the copies, as it does for every source.
         """
-        urls = self._page_urls()
+        with self._fetch.noting_index() as outcomes:
+            urls = self._page_urls()
         index = urls if isinstance(urls, dict) else dict.fromkeys(urls)
-        yield from self._pages.crawl(
+        for cam in self._pages.crawl(
             index,
             self._page_step,
             budget=self.budget,
             max_age_seconds=self.max_age_days * 86400,
-        )
+            version=f"{RECORD_VERSION}.{self.record_version}",
+            complete=all(o == OK for o in outcomes),
+        ):
+            yield self._listed(cam)
 
-    def evict(self, dead_targets: Collection[str]) -> None:
-        """Evict the records the last refresh reused that hold a dead target.
+    def evict(self, dead: Collection[str], offline: Collection[str]) -> None:
+        """Hand the page cache the last refresh's liveness verdicts.
 
-        Liveness calls this with the targets that failed it (`dead-manifest`,
-        `resolve-failed`), so the next refresh fetches those pages afresh.
+        `dead` targets failed with an answer (`dead-manifest`, `resolve-failed`), so
+        their pages are fetched afresh; `offline` ones are YouTube cams off air.
         """
-        self._pages.evict(dead_targets)
+        self._pages.evict(dead, offline)

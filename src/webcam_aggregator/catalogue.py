@@ -429,14 +429,21 @@ def _refresh(
             live: Mapping[str, str] = youtube_live(yt_ids) if yt_ids else {}
         reasons = thread_map(lambda c: verdicts.drop_reason(c, live), cands)
         if isinstance(src, HtmlScraperSource):
-            # A cam whose cached page record fails liveness may only have gone stale
-            # (a lapsed token, a changed embed), so its page is fetched again.
+            # A reused page record whose cam fails liveness may only have gone stale
+            # (a lapsed token, a changed embed, a YouTube cam on a new broadcast), so
+            # the page cache has its page fetched again.
+            labels = [r.partition(":")[0] if r else None for r in reasons]
             src.evict(
                 {
                     c.target_url
-                    for c, r in zip(cands, reasons, strict=True)
-                    if r and r.partition(":")[0] in _STALE_RECORD
-                }
+                    for c, r in zip(cands, labels, strict=True)
+                    if r in _STALE_RECORD
+                },
+                {
+                    c.target_url
+                    for c, r in zip(cands, labels, strict=True)
+                    if r == YT_OFFLINE
+                },
             )
         return _tally(src.name, cands, reasons, live)
     except Exception:
@@ -551,6 +558,7 @@ class Scheduler:
             "FROM source s LEFT JOIN kept_cam k ON k.source = s.name "
             "ORDER BY s.name, k.pos"
         )
+        rows = rows or []  # unreadable: a cold start
         now = self._clock()
         restored: dict[str, Hist] = {}
         stale: set[str] = set()

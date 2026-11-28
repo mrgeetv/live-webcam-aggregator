@@ -41,6 +41,7 @@ from webcam_aggregator.extractors.wetmet import WetmetResolver
 from webcam_aggregator.extractors.ytdlp import YtDlpExtractor
 from webcam_aggregator.fetch import (
     MANIFEST_MAX_BYTES,
+    NO_ANSWER,
     Fetcher,
     FetcherPostProtocol,
     FetchStats,
@@ -52,8 +53,10 @@ from webcam_aggregator.models import (
     DEAD_MANIFEST,
     NO_EXTRACTOR,
     RESOLVE_FAILED,
+    UNREACHABLE,
     Candidate,
     CatalogueEntry,
+    UnansweredError,
 )
 from webcam_aggregator.registry import Registry
 from webcam_aggregator.serving import (
@@ -129,6 +132,10 @@ def origin_of(url: str) -> str:
     return f"{p.scheme}://{p.hostname}/"
 
 
+def _fetch_error(outcome: str, msg: str) -> ValueError:
+    return UnansweredError(msg) if outcome in NO_ANSWER else ValueError(msg)
+
+
 def _resolver_get(fetcher: Fetcher) -> Callable[[str], str]:
     def get_text(url: str) -> str:
         body, outcome = fetcher.get_with_outcome(url)
@@ -139,7 +146,7 @@ def _resolver_get(fetcher: Fetcher) -> Callable[[str], str]:
             # truncated), making the count unreadable. The URL is already logged at
             # DEBUG by liveness, and serve-time failures log the cam's target.
             msg = f"resolver fetch failed: {outcome}"
-            raise ValueError(msg)
+            raise _fetch_error(outcome, msg)
         return body
 
     return get_text
@@ -158,7 +165,7 @@ def _baltic_post(fetcher: FetcherPostProtocol) -> Callable[[str, dict[str, str]]
             # No URL for the same reason as _resolver_get: the message becomes an
             # aggregated INFO detail.
             msg = f"resolver post failed: {outcome}"
-            raise ValueError(msg)
+            raise _fetch_error(outcome, msg)
         return body
 
     return post
@@ -327,38 +334,50 @@ def make_liveness_check(
             # It is aggregated at INFO, so any URL it quotes is trimmed, query and
             # all: a cam's id would split one failure mode into a bucket per cam.
             detail = trim_urls(str(exc), keep_ids=False)[:_DETAIL_CHARS]
-            return f"{RESOLVE_FAILED}:{detail}"
+            label = UNREACHABLE if isinstance(exc, UnansweredError) else RESOLVE_FAILED
+            return f"{label}:{detail}"
         if r.stream_type != "hls":
             return None  # mp4/other: trust the resolve
-        # Actually fetch the HLS manifest — DirectHls/ipcamlive resolve without
-        # fetching, so this is what catches offline (404), DASH, and the empty
-        # playlist a CDN serves for an expired token (a 200 that looks like HLS
-        # until you notice it lists nothing — see serving.is_playable_manifest).
-        manifest, _ = fetch(r.url)
-        if manifest is None or not is_playable_manifest(manifest):
-            log.debug("liveness: dead/non-HLS manifest %s -> %s", c.target_url, r.url)
-            return DEAD_MANIFEST
-        # A master can answer 200 while the variant behind it is gone (an empty
-        # body, a header-only stub, a 404 chunklist), so judge the variant a player
-        # starts on as well.
-        if "#EXT-X-STREAM-INF" in manifest and not variant_alive(c, manifest, r.url):
-            return DEAD_MANIFEST
-        return None
-
-    def variant_alive(c: Candidate, master: str, url: str) -> bool:
-        variant = first_variant(master, url)
-        if variant is None:
-            log.debug("liveness: master names no variant %s", c.target_url)
-            return False
-        body, outcome = fetch(variant)
-        if (body is not None and not is_playable_manifest(body)) or (
-            outcome in _VARIANT_GONE
-        ):
-            log.debug("liveness: dead variant %s -> %s", c.target_url, variant)
-            return False
-        return True
+        return _manifest_verdict(fetch, c, r.url)
 
     return check
+
+
+def _manifest_verdict(
+    fetch: Callable[[str], tuple[str | None, str]], c: Candidate, url: str
+) -> str | None:
+    # Actually fetch the HLS manifest — DirectHls/ipcamlive resolve without
+    # fetching, so this is what catches offline (404), DASH, and the empty
+    # playlist a CDN serves for an expired token (a 200 that looks like HLS
+    # until you notice it lists nothing — see serving.is_playable_manifest).
+    manifest, outcome = fetch(url)
+    if manifest is None and outcome in NO_ANSWER:
+        return UNREACHABLE
+    if manifest is None or not is_playable_manifest(manifest):
+        log.debug("liveness: dead/non-HLS manifest %s -> %s", c.target_url, url)
+        return DEAD_MANIFEST
+    # A master can answer 200 while the variant behind it is gone (an empty
+    # body, a header-only stub, a 404 chunklist), so judge the variant a player
+    # starts on as well.
+    if "#EXT-X-STREAM-INF" in manifest and not _variant_alive(fetch, c, manifest, url):
+        return DEAD_MANIFEST
+    return None
+
+
+def _variant_alive(
+    fetch: Callable[[str], tuple[str | None, str]], c: Candidate, master: str, url: str
+) -> bool:
+    variant = first_variant(master, url)
+    if variant is None:
+        log.debug("liveness: master names no variant %s", c.target_url)
+        return False
+    body, outcome = fetch(variant)
+    if (body is not None and not is_playable_manifest(body)) or (
+        outcome in _VARIANT_GONE
+    ):
+        log.debug("liveness: dead variant %s -> %s", c.target_url, variant)
+        return False
+    return True
 
 
 @dataclass(frozen=True)

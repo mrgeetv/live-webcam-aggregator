@@ -227,8 +227,10 @@ class Store:
             log.info("store: writing again")
         return True
 
-    def read(self, sql: str, params: tuple[Any, ...] = ()) -> list[tuple[Any, ...]]:
-        """Return the rows of one query, or none (with a WARNING) if it fails."""
+    def read(
+        self, sql: str, params: tuple[Any, ...] = ()
+    ) -> list[tuple[Any, ...]] | None:
+        """Return the rows of one query, or None (with a WARNING) if it fails."""
         try:
             # mode=rw: a read must never create an empty DB where the file was.
             with contextlib.closing(
@@ -243,7 +245,7 @@ class Store:
                 return conn.execute(sql, params).fetchall()
         except sqlite3.Error as exc:
             log.warning("store: read failed — %s: %s", type(exc).__name__, exc)
-            return []
+            return None
 
     def close(self) -> None:
         """Close the write connection; a storeless store also deletes its file."""

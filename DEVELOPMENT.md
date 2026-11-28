@@ -311,9 +311,10 @@ extractor ran and failed), `dead-manifest` (resolved, but the manifest, or a mas
 playlist's first variant, is dead, isn't HLS, or is an *empty* playlist — an expired
 CDN token typically answers 200 with a well-formed HLS document listing no segments,
 so content is checked, not the header; a variant that fails to fetch counts as dead
-only on a 404, 410 or 500)
-and `yt-offline` (the YouTube Data API says it isn't live — a spike across every source
-at once means a Data API problem, not a cam problem).
+only on a 404, 410 or 500), `unreachable` (a fetch got no answer: a timeout, a
+refused connection, DNS, the pacer's backoff, or a 429, 502, 503 or 504; it says
+nothing about the cam) and `yt-offline` (the YouTube Data API says it isn't live — a spike across every
+source at once means a Data API problem, not a cam problem).
 
 At `DEBUG` you additionally get per-request access logging (minus `/health`) and the
 per-cam detail behind those counts: the specific target URLs with no extractor, each
@@ -377,21 +378,29 @@ failed source's kept set, so a failure surfaces immediately. See the
 ### Page cache
 
 A scraper fetches only the cam pages that are new, due (a record serves for 3.5–7
-days) or evicted (a reused record whose cam failed liveness as `dead-manifest` or
-`resolve-failed`); the rest serve from their records. So after the first refresh a
-source's `fetched` counts are a fraction of its page count, and that's normal. Three
-guards stop a block emptying the records, each logging a `WARNING` on the source:
+days), evicted (a reused record whose cam failed liveness as `dead-manifest` or
+`resolve-failed`) or made by an older `record_version`; the rest serve from their
+records. A reused page whose cams are all `yt-offline` is due again within a day. So
+after the first refresh a source's `fetched` counts are a fraction of its page count,
+and that's normal. Guards stop a block emptying the records, each logging a `WARNING`
+on the source:
 
 ```text
-skyline: 12 re-fetched pages that held cams came back empty, and none kept theirs; a soft block? keeping their records
-skyline: stopped fetching after 20 pages, most of the last 20 refused (blocked?); 2400 pages left to their records
+skyline: 12 fetched pages came back empty while no page showed cams; a soft block? keeping their records
+skyline: stopped fetching after 20 pages, most of the last 20 refused (blocked?); 2400 pages not fetched serve their records, if any
+skyline: the last 5 fresh fetches were all refused (blocked?)
 skyline: index lists 300 pages, under half the 6000 it listed before; keeping the records of the pages it left out
+skyline: index has listed under half its pages 2 refreshes in a row; dropping the records of the 5700 pages it left out
+skyline: liveness would evict 900 of 1600 reused page records at once; a probe-side outage? keeping them
 ```
 
 A failed page fetch keeps the page's old record and is retried first next refresh;
-after three failures in a row it waits a full max age. A failed extra hop (such as
-whatsupcams' stream API) counts the same, except a 404 or 410, which says that embed
-is gone. A 404 or 410 on the page itself empties its record at once.
+after three failures in a row it waits as a fresh record would (a day, for a page that
+never had one). A failed extra hop (such as whatsupcams' stream API) counts the same,
+except a 404 or 410, which says that embed is gone. A 404 or 410 on the page itself
+empties its record at once; an empty 200 does only while other pages still show cams,
+and a page that had cams must answer empty twice. An index that failed to fetch in
+part drops no records.
 
 ### Playback failures
 

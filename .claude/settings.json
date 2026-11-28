@@ -28,6 +28,10 @@
           {
             "type": "command",
             "command": "jq -r '.tool_input.file_path // .tool_response.filePath' | grep -qE 'src/webcam_aggregator/.*\\.py$' && echo '{\"hookSpecificOutput\":{\"hookEventName\":\"PostToolUse\",\"additionalContext\":\"You edited a webcam_aggregator source module. Does this need a new or updated test? Tests live in tests/ as *_test.py (the name-tests-test hook rejects test_*.py), the suite is fully offline (inject fakes, real sockets on port 0 - no network), and a coverage floor gates the commit. Add or adjust the matching *_test.py now.\"}}' || true"
+          },
+          {
+            "type": "command",
+            "command": "jq -r '.tool_input.file_path // .tool_response.filePath' | grep -E 'src/webcam_aggregator/sources/[^/]+\\.py$' | grep -qv 'page_cache' && echo '{\"hookSpecificOutput\": {\"hookEventName\": \"PostToolUse\", \"additionalContext\": \"You edited a scraper source (or the extraction ladder in sources/base.py). If the change alters what a page yields (its cams, titles, categories, targets or predisc keys), bump record_version on that source (or RECORD_VERSION in sources/base.py, for a change that reaches every scraper): otherwise its cached page records keep serving the old result for up to 7 days.\"}}' || true"
           }
         ]
       }

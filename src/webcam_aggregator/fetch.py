@@ -128,6 +128,20 @@ TOO_MANY_REDIRECTS = "too-many-redirects"
 REDIRECT_NO_LOCATION = "redirect-no-location"
 UNEXPECTED_REDIRECT = "unexpected-redirect"
 HOST_BACKOFF = "host-backoff"  # refused by the HostPacer: host is shedding load
+# Outcomes where the upstream gave no answer about the URL: it is unreachable or
+# shedding load, which says nothing about what the URL serves.
+NO_ANSWER = frozenset(
+    {
+        DNS_ERROR,
+        TIMEOUT,
+        CONN_ERROR,
+        HOST_BACKOFF,
+        "http-429",
+        "http-502",
+        "http-503",
+        "http-504",
+    }
+)
 
 
 def _validate_ip(url: str) -> tuple[str | None, str]:

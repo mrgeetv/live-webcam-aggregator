@@ -47,6 +47,7 @@ MIGRATIONS: tuple[tuple[str, ...], ...] = (
             fetched_at INTEGER,
             due_at INTEGER,
             failures INTEGER NOT NULL DEFAULT 0,
+            record_version TEXT,
             PRIMARY KEY (source, page_url)
         ) STRICT""",
         # The cams a page record holds, titled; `pos` keeps the page's order.

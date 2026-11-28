@@ -5,6 +5,8 @@ import logging
 import threading
 from typing import TYPE_CHECKING, override
 
+import pytest
+
 from webcam_aggregator import store
 from webcam_aggregator.app import source_status_for
 from webcam_aggregator.catalogue import (
@@ -20,8 +22,6 @@ from webcam_aggregator.store import open_storeless
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterable, Mapping
     from pathlib import Path
-
-    import pytest
 
     from webcam_aggregator.sources.base import Source
 
@@ -1702,13 +1702,17 @@ class _PagesSrc(HtmlScraperSource[None]):
         return url
 
 
+@pytest.mark.parametrize(
+    ("reason", "refetched"),
+    [("dead-manifest", ["https://s/0"]), ("unreachable", [])],
+)
 def test_a_reused_page_whose_cam_fails_liveness_is_fetched_again(
-    tmp_path: Path,
+    tmp_path: Path, reason: str, refetched: list[str]
 ) -> None:
     clock = _Clock()
     src = _PagesSrc(PageCache(store.Store(tmp_path / "s.db"), "paged", clock=clock))
     dead = {
-        "https://cdn.example/0.m3u8": "dead-manifest",
+        "https://cdn.example/0.m3u8": reason,
         "https://cdn.example/1.m3u8": "no-extractor",
     }
     s = _scheduler([src], drop_reason_for=lambda c: dead.get(c.target_url), clock=clock)
@@ -1720,4 +1724,4 @@ def test_a_reused_page_whose_cam_fails_liveness_is_fetched_again(
 
     _finish_all(s, s.tick())
 
-    assert src.fetched == ["https://s/0"]
+    assert src.fetched == refetched

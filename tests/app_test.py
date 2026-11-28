@@ -6,7 +6,7 @@ import signal
 import subprocess
 import sys
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, NoReturn
+from typing import TYPE_CHECKING, Any, NoReturn, override
 
 import googleapiclient.discovery
 import pytest
@@ -149,6 +149,37 @@ def test_liveness_check_fetch_verifies_hls() -> None:
     assert make_liveness_check(resolve, _upstream({}))(cand) == "dead-manifest"
     dash = _upstream({"https://cdn.x/p.m3u8": "<?xml?><MPD/>"})
     assert make_liveness_check(resolve, dash)(cand) == "dead-manifest"
+
+
+@pytest.mark.parametrize(
+    "outcome", ["timeout", "conn-error", "host-backoff", "http-503"]
+)
+def test_liveness_says_unreachable_when_the_manifest_never_answered(
+    outcome: str,
+) -> None:
+    def resolve(_id: str, _url: str) -> Resolved:
+        return Resolved(url="https://cdn.x/p.m3u8", stream_type="hls", ttl_seconds=None)
+
+    fetch = _upstream({"https://cdn.x/p.m3u8": (None, outcome)})
+    assert make_liveness_check(resolve, fetch)(_probe_candidate()) == "unreachable"
+
+
+def test_liveness_says_unreachable_when_the_resolver_never_got_an_answer() -> None:
+    class _TimingOut(Fetcher):
+        @override
+        def get_with_outcome(
+            self, url: str, timeout: float = 20.0
+        ) -> tuple[str | None, str]:
+            return None, "timeout"
+
+    get = _app._resolver_get(_TimingOut())  # pyright: ignore[reportPrivateUsage]
+
+    def resolve(_id: str, url: str) -> Resolved:
+        get(url)
+        raise AssertionError
+
+    check = make_liveness_check(resolve, _upstream({}))
+    assert check(_probe_candidate()) == "unreachable:resolver fetch failed: timeout"
 
 
 def test_liveness_rejects_an_empty_playlist() -> None:

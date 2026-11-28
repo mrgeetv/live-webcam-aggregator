@@ -1,5 +1,6 @@
 import contextlib
 import threading
+from dataclasses import replace
 from functools import partial
 from typing import TYPE_CHECKING, override
 
@@ -641,6 +642,53 @@ def test_the_budget_takes_new_pages_then_the_longest_due(tmp_path: Path) -> None
     assert sorted(site.fetched) == [a, c, d]
 
 
+def test_a_bumped_record_version_refetches_pages_while_old_records_serve(
+    tmp_path: Path,
+) -> None:
+    db, clock, site = tmp_path / "s.db", _Clock(), _Site(_pages(3))
+    urls = list(site.bodies)
+    _refresh(_cached(site, urls, db, clock))
+    site.fetched.clear()
+    src = _cached(site, urls, db, clock)
+    src.record_version += 1
+    src.budget = 1
+
+    assert _refresh(src) == [_target(i) for i in range(3)]
+    assert len(site.fetched) == 1
+    _refresh(src)
+    _refresh(src)
+    site.fetched.clear()
+    assert _refresh(src) == [_target(i) for i in range(3)]
+    assert site.fetched == []
+
+
+class _ListedSource(_StubSource):
+    """Its category comes from the index, read afresh each refresh."""
+
+    listed: str | None = None
+
+    @override
+    def _page_meta(self, html: str, url: str) -> tuple[str | None, str]:
+        return None, "Page Title"
+
+    @override
+    def _listed(self, cam: Candidate) -> Candidate:
+        return replace(cam, category=self.listed)
+
+
+def test_what_the_index_says_reaches_cams_served_from_records(tmp_path: Path) -> None:
+    db, clock, site = tmp_path / "s.db", _Clock(), _Site(_pages(1))
+    pages = PageCache(Store(db), "stub", clock=clock)
+    src = _ListedSource(site, list(site.bodies), pages=pages)
+    src.listed = None  # the category index failed on the refresh that fetched it
+    _refresh(src)
+    site.fetched.clear()
+    src.listed = "Beaches"
+
+    assert [c.category for c in src.discover()] == ["Beaches"]
+    assert site.fetched == []
+
+
 def test_a_newer_lastmod_refetches_a_page_before_it_is_due(tmp_path: Path) -> None:
     db, clock, site = tmp_path / "s.db", _Clock(), _Site(_pages(2))
     a, b = list(site.bodies)
@@ -659,14 +707,67 @@ def test_liveness_evicts_a_reused_record_holding_a_dead_target(tmp_path: Path) -
     a, b = list(site.bodies)
     src = _cached(site, [a, b], db, clock)
     _refresh(src)
-    src.evict({_target(1)})  # fetched this refresh: its record stands
+    src.evict({_target(1)}, set())  # fetched this refresh: its record stands
     site.fetched.clear()
     _refresh(src)
     assert site.fetched == []
-    src.evict({_target(0)})  # reused this refresh: evicted
+    src.evict({_target(0)}, set())  # reused this refresh: evicted
     site.bodies[a] = _yt(9)
 
     assert _refresh(_cached(site, [a, b], db, clock)) == [_target(9), _target(1)]
+    assert site.fetched == [a]
+
+
+def test_an_evicted_dead_cam_waits_behind_older_due_pages(tmp_path: Path) -> None:
+    db, clock, site = tmp_path / "s.db", _Clock(), _Site(_pages(2))
+    a, dead = list(site.bodies)
+    src = _cached(site, [a, dead], db, clock)
+    src.budget = 1
+    _refresh(src)  # a
+    _refresh(src)  # dead
+    for _ in range(3):  # reused and evicted, fetched afresh, reused and evicted
+        clock.now += _DAY
+        _refresh(src)
+        src.evict({_target(1)}, set())
+    site.fetched.clear()
+    clock.now += 4.1 * _DAY  # a is due, and was fetched before dead last was
+
+    _refresh(src)
+
+    assert site.fetched == [a]
+
+
+def test_liveness_failing_most_reused_records_at_once_evicts_none(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    db, clock, site = tmp_path / "s.db", _Clock(), _Site(_pages(10))
+    src = _cached(site, list(site.bodies), db, clock)
+    _refresh(src)
+    _refresh(src)
+    src.evict({_target(i) for i in range(9)}, set())
+    site.fetched.clear()
+
+    assert len(_refresh(src)) == 10
+    assert site.fetched == []
+    assert "would evict 9 of 10" in caplog.text
+
+
+def test_a_reused_record_whose_cams_are_all_off_air_is_due_in_a_day(
+    tmp_path: Path,
+) -> None:
+    db, clock, site = tmp_path / "s.db", _Clock(), _Site(_pages(2))
+    a, b = list(site.bodies)
+    src = _cached(site, [a, b], db, clock)
+    _refresh(src)
+    _refresh(src)
+    src.evict(set(), {_target(0)})
+    site.fetched.clear()
+
+    clock.now += 0.9 * _DAY
+    assert _refresh(src) == [_target(0), _target(1)]
+    assert site.fetched == []
+    clock.now += 0.2 * _DAY
+    _refresh(src)
     assert site.fetched == [a]
 
 
@@ -757,8 +858,11 @@ def test_a_new_page_failing_three_times_keeps_what_it_found(tmp_path: Path) -> N
     for _ in range(3):
         assert _refresh(src) == [_target(0)]
     site.fetched.clear()
-    assert _refresh(src) == [_target(0)]  # now a record, waiting out a max age
+    assert _refresh(src) == [_target(0)]  # now a record, waiting a day
     assert site.fetched == []
+    clock.now += 1.1 * _DAY
+    _refresh(src)
+    assert "https://s/0" in site.fetched
 
 
 @pytest.mark.parametrize("status", ["http-404", "http-410"])
@@ -787,7 +891,8 @@ def test_an_empty_page_writes_an_empty_record(tmp_path: Path) -> None:
     clock.now += 8 * _DAY
     site.bodies[a] = "<p>no cam here any more</p>"
 
-    assert _refresh(src) == [_target(1)]
+    assert _refresh(src) == [_target(0), _target(1)]  # once could be a blip
+    assert _refresh(src) == [_target(1)]  # twice, while b still shows its cam
     site.fetched.clear()
     assert _refresh(src) == [_target(1)]
     assert site.fetched == []
@@ -803,7 +908,8 @@ def test_pages_that_all_come_back_empty_keep_their_records(
     for u in site.bodies:
         site.bodies[u] = "<p>Just a moment...</p>"
 
-    assert sorted(_refresh(src)) == [_target(i) for i in range(5)]
+    for _ in range(2):
+        assert _refresh(src) == [_target(i) for i in range(5)]  # in index order
     assert "soft block" in caplog.text
     site.fetched.clear()
     _refresh(src)
@@ -836,7 +942,117 @@ def test_one_page_keeping_its_cams_means_the_empties_are_real(
     for u in list(site.bodies)[:5]:
         site.bodies[u] = "<p>gone</p>"
 
+    _refresh(src)
     assert _refresh(src) == [_target(5)]
+
+
+def test_a_small_site_drops_a_removed_cam_without_crying_soft_block(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    db, clock, site = tmp_path / "s.db", _Clock(), _Site(_pages(6))
+    urls = list(site.bodies)
+    src = _cached(site, urls[:1], db, clock)
+    for i in range(6):  # one page fetched a day, so one comes due a day
+        src._urls = urls[: i + 1]  # pyright: ignore[reportPrivateUsage]
+        _refresh(src)
+        clock.now += _DAY
+    site.bodies[urls[1]] = "<p>no cam here any more</p>"
+    clock.now += 1.05 * _DAY
+    _refresh(src)  # page 0 comes due, still with its cam
+
+    got: list[str] = []
+    for _ in range(5):  # page 1 comes due empty, then is retried alone
+        clock.now += 0.4 * _DAY
+        got = _refresh(src)
+
+    assert _target(1) not in got
+    assert "soft block" not in caplog.text
+
+
+def test_evicted_pages_answering_empty_under_a_block_keep_their_cams(
+    tmp_path: Path,
+) -> None:
+    db, clock, site = tmp_path / "s.db", _Clock(), _Site(_pages(10))
+    src = _cached(site, list(site.bodies), db, clock)
+    _refresh(src)
+    _refresh(src)
+    src.evict({_target(i) for i in range(7)}, set())  # a block answering 200
+    for u in site.bodies:
+        site.bodies[u] = "<p>Just a moment...</p>"
+
+    for _ in range(3):
+        assert _refresh(src) == [_target(i) for i in range(10)]
+
+
+def test_a_soft_block_on_a_small_site_keeps_every_record(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    db, clock, site = tmp_path / "s.db", _Clock(), _Site(_pages(6))
+    urls = list(site.bodies)
+    for i in range(6):  # one page fetched a day, so one comes due a day
+        _refresh(_cached(site, urls[: i + 1], db, clock))
+        clock.now += _DAY
+    for u in urls:
+        site.bodies[u] = "<p>Just a moment...</p>"
+
+    got: list[str] = []
+    for _ in range(8):
+        clock.now += _DAY
+        got = _refresh(_cached(site, urls, db, clock))
+
+    assert got == [_target(i) for i in range(6)]
+    assert "soft block" in caplog.text
+
+
+def test_a_first_crawl_that_finds_no_cams_anywhere_records_nothing(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    db, clock, site = tmp_path / "s.db", _Clock(), _Site(_pages(10))
+    real = dict(site.bodies)
+    for u in site.bodies:
+        site.bodies[u] = "<p>Just a moment...</p>"
+    src = _cached(site, list(real), db, clock)
+
+    assert _refresh(src) == []
+    assert "soft block" in caplog.text
+    site.bodies = real
+    site.fetched.clear()
+    clock.now += _DAY
+
+    assert _refresh(src) == [_target(i) for i in range(10)]
+    assert len(site.fetched) == 10
+
+
+def test_a_small_site_refusing_every_fetch_says_so(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    db, clock, site = tmp_path / "s.db", _Clock(), _Site(_pages(5))
+    src = _cached(site, list(site.bodies), db, clock)
+    _refresh(src)
+    clock.now += 8 * _DAY
+    site.outcomes = dict.fromkeys(site.bodies, "http-403")
+
+    assert len(_refresh(src)) == 5  # the old records still serve
+
+    assert "the last 5 fresh fetches were all refused" in caplog.text
+
+
+def test_a_hop_host_refusing_never_stops_a_refresh(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(
+        page_cache, "thread_imap", partial(fetch_mod.thread_imap, workers=1)
+    )
+    db, clock, site = tmp_path / "s.db", _Clock(), _Site(_pages(40))
+    for u in list(site.bodies):
+        site.outcomes[u.replace("https://s/", "https://hop/")] = "conn-error"
+    src = _HopSource(
+        site, list(site.bodies), pages=PageCache(Store(db), "stub", clock=clock)
+    )
+
+    _refresh(src)
+
+    assert "stopped fetching" not in caplog.text
 
 
 def test_a_refresh_stops_fetching_when_most_fetches_are_refused(
@@ -897,6 +1113,74 @@ def test_an_index_that_lists_half_drops_the_missing_records(tmp_path: Path) -> N
     _refresh(_cached(site, urls, db, clock))
 
     assert sorted(site.fetched) == sorted(urls[5:])
+
+
+def test_an_index_that_stays_shrunk_drops_the_missing_records_next_time(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    db, clock, site = tmp_path / "s.db", _Clock(), _Site(_pages(10))
+    urls = list(site.bodies)
+    src = _cached(site, urls, db, clock)
+    _refresh(src)
+    src._urls = urls[:3]  # pyright: ignore[reportPrivateUsage]
+    _refresh(src)
+    _refresh(src)  # the second shrunk refresh in a row: a real shrink
+    assert "dropping the records" in caplog.text
+    site.fetched.clear()
+    src._urls = urls  # pyright: ignore[reportPrivateUsage]
+
+    _refresh(src)
+
+    assert sorted(site.fetched) == sorted(urls[3:])
+
+
+class _SitemapSource(_StubSource):
+    """Its index is two sitemaps, either of which can fail."""
+
+    @override
+    def _page_urls(self) -> list[str]:
+        return [
+            u
+            for m in ("https://s/map-a", "https://s/map-b")
+            for u in (self._fetch.get(m) or "").split()
+        ]
+
+
+def test_an_index_with_a_failed_part_deletes_no_records(tmp_path: Path) -> None:
+    db, clock, site = tmp_path / "s.db", _Clock(), _Site(_pages(6))
+    urls = list(site.bodies)
+    site.bodies["https://s/map-a"] = " ".join(urls[:4])
+    site.bodies["https://s/map-b"] = " ".join(urls[4:])
+    pages = PageCache(Store(db), "stub", clock=clock)
+    src = _SitemapSource(site, [], pages=pages)
+    _refresh(src)
+    site.outcomes["https://s/map-b"] = "timeout"
+    _refresh(src)
+    del site.outcomes["https://s/map-b"]
+    site.fetched.clear()
+
+    assert len(_refresh(src)) == 6
+
+    assert [u for u in site.fetched if "map" not in u] == []
+
+
+def test_a_failed_store_read_fetches_every_page_and_overwrites_no_record(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    db, clock, site = tmp_path / "s.db", _Clock(), _Site(_pages(3))
+    urls = list(site.bodies)
+    _refresh(_cached(site, urls, db, clock))
+    site.outcomes = dict.fromkeys(urls, "timeout")
+    site.fetched.clear()
+    with monkeypatch.context() as m:
+        m.setattr(Store, "read", lambda *_a, **_k: None)
+        assert _refresh(_cached(site, urls, db, clock)) == []
+    assert sorted(site.fetched) == sorted(urls)
+    site.outcomes = {}
+    site.fetched.clear()
+
+    assert _refresh(_cached(site, urls, db, clock)) == [_target(i) for i in range(3)]
+    assert site.fetched == []
 
 
 def test_a_store_that_fails_writes_says_so_once_per_refresh(
