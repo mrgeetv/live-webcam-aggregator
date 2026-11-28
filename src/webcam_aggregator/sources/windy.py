@@ -50,10 +50,10 @@ _INDEX_MAX_AGE = 7 * _DAY
 # A scan that fell short (a call failed, the ceiling cut it, it shrank) is retried
 # this soon: sooner would rescan every refresh while the shortfall lasts.
 _INDEX_RETRY = _DAY
-# Hard ceiling on ONE enumeration pass's requests, so a dense corpus can never turn
-# the grid scan into a five-figure burst at node.windy.com; it leaves headroom past
-# the grid's own points for pagination without unbounding it.
-_ENUM_MAX_REQUESTS = 7000
+# Hard ceiling on ONE scan's list calls, so a dense corpus can't turn the weekly scan
+# into an unbounded burst at node.windy.com. Every grid point's first page is read
+# whatever it says; only the pagination they ask for is cut to fit.
+_ENUM_MAX_REQUESTS = 12000
 # a dense-region circle holds ~4.6k cams; past this cap the overlapping neighbour
 # circles cover the remainder, so deeper paging is waste
 _CIRCLE_CAP = 4500
@@ -115,13 +115,16 @@ def _titles(cams: list[dict[str, object]]) -> dict[str, str]:
 @dataclass(frozen=True)
 class _Scan:
     titles: dict[str, str]  # stream page URL -> display title
-    truncated: bool  # the request ceiling cut it short
+    needed: int  # list calls a complete scan takes, the ceiling aside
     failed: int  # list calls that failed or answered garbage
 
     def shortfall(self) -> str | None:
         """Say how the scan was cut short, or None if it ran to the end."""
-        if self.truncated:
-            return "stopped at its request ceiling"
+        if self.needed > _ENUM_MAX_REQUESTS:
+            return (
+                f"needed {self.needed} list calls, over its ceiling of "
+                f"{_ENUM_MAX_REQUESTS}"
+            )
         if self.failed:
             return f"had {self.failed} failed list calls"
         return None
@@ -148,12 +151,13 @@ class WindySource(HtmlScraperSource[None]):
     _held_due: int | None = None
 
     def _scan(self) -> _Scan:
-        """Grid-scan the list API, under the request ceiling."""
+        """Grid-scan the list API: every point's first page, then its pages to fit."""
         points = _grid()
         first = [_LIST.format(lat=lat, lon=lon, off=0) for lat, lon in points]
+        room = max(0, _ENUM_MAX_REQUESTS - len(first))
         extras: list[str] = []
         titles: dict[str, str] = {}
-        truncated, failed = False, 0
+        failed = wanted = 0
         for (lat, lon), raw in zip(
             points, thread_imap(self._fetch.get, first), strict=True
         ):
@@ -163,20 +167,19 @@ class WindySource(HtmlScraperSource[None]):
                 continue
             total, cams = got
             titles |= _titles(cams)
-            for off in range(_PAGE, min(total, _CIRCLE_CAP), _PAGE):
-                if len(first) + len(extras) >= _ENUM_MAX_REQUESTS:
-                    truncated = True
-                    break
-                extras.append(_LIST.format(lat=lat, lon=lon, off=off))
-            if truncated:
-                break
+            offsets = range(_PAGE, min(total, _CIRCLE_CAP), _PAGE)
+            wanted += len(offsets)
+            extras += (
+                _LIST.format(lat=lat, lon=lon, off=off)
+                for off in offsets[: room - len(extras)]
+            )
         for raw in thread_imap(self._fetch.get, extras):
             got = _cams_of(raw)
             if got is None:
                 failed += 1
             else:
                 titles |= _titles(got[1])
-        return _Scan(titles, truncated, failed)
+        return _Scan(titles, len(first) + wanted, failed)
 
     @override
     def _page_urls(self) -> dict[str, int | None]:

@@ -70,14 +70,16 @@ class _FakeFetch:
 
     cams: list[dict[str, object]]
     fail_one: bool
+    stream_fetches: list[int]
+    list_fetches: int
 
     def __init__(
         self, cams: list[dict[str, object]] | None = None, *, fail_one: bool = False
     ) -> None:
         self.cams = _CAMS if cams is None else cams
         self.fail_one = fail_one
-        self.stream_fetches: list[int] = []
-        self.list_fetches: int = 0
+        self.stream_fetches = []
+        self.list_fetches = 0
 
     def get(self, url: str, _timeout: float = 20.0) -> str | None:
         sm = _STREAM.search(url)
@@ -272,6 +274,28 @@ def test_windy_keeps_what_two_small_scans_left_out_with_a_full_one_between(
         assert _targets(_windy(_FakeFetch(cams), db, clock)) == {_FERATEL, _MALIBU}
 
 
+def test_windy_reads_every_grid_point_even_when_a_scan_outgrows_its_ceiling(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    class _DenseEverywhere(_FakeFetch):
+        @override
+        def get(self, url: str, _timeout: float = 20.0) -> str | None:
+            body = super().get(url, _timeout)  # counts the list call
+            m = _NEARBY.search(url)
+            if not m:
+                return body
+            # the grid's top row, the last points a scan reaches
+            here = float(m[1]) > 69 and m[3] == "0"
+            return json.dumps({"cams": [_CAMS[1]] if here else [], "total": 4500})
+
+    fetch = _DenseEverywhere()
+    assert _targets(_windy(fetch, tmp_path / "s.db", _Clock())) == {_MALIBU}
+    assert fetch.list_fetches == 12000
+    assert "grid scan needed 686520 list calls, over its ceiling of 12000" in (
+        caplog.text
+    )
+
+
 def test_windy_retries_a_scan_cut_short_by_the_request_ceiling_a_day_later(
     tmp_path: Path, caplog: pytest.LogCaptureFixture
 ) -> None:
@@ -286,7 +310,7 @@ def test_windy_retries_a_scan_cut_short_by_the_request_ceiling_a_day_later(
 
     db, clock = tmp_path / "s.db", _Clock()
     assert _targets(_windy(_Dense(), db, clock)) == {_FERATEL, _MALIBU}
-    assert "windy: grid scan stopped at its request ceiling" in caplog.text
+    assert "list calls, over its ceiling of 12000" in caplog.text
 
     clock.now += 0.9 * _DAY
     fetch = _Dense()
