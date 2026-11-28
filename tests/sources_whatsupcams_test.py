@@ -28,12 +28,17 @@ _PODSTRANA = (
 _ZOO = f"{_SITE}/en/webcams/croatia/zagreb-county/zagreb-center/gyps-webcam-zagreb-zoo/"
 _NOCAM = f"{_SITE}/en/webcams/croatia/istria/pula/retired-cam-page/"
 _DEADAPI = f"{_SITE}/en/webcams/slovenia/goriska/nova-gorica/bevk-square-nova-gorica/"
+# every cam also has a page per language, each the same cam
+_PODSTRANA_DE = (
+    f"{_SITE}/de/webcams/kroatien/split-dalmatien/podstrana-de/podstrana-strand/"
+)
 
 # the bare /en/webcams/ archive entry must be skipped
 _SITEMAP1 = f"""<urlset>
   <url><loc>{_SITE}/en/webcams/</loc></url>
   <url><loc>{_PODSTRANA}</loc></url>
   <url><loc>{_NOCAM}</loc></url>
+  <url><loc>{_PODSTRANA_DE}</loc></url>
 </urlset>
 """
 # a cross-sitemap repeat of podstrana must still yield one candidate
@@ -69,6 +74,10 @@ _API_JSON = {
         "name": "hr_podstrana01",
         "hls": {"url": "https://cdn-008.whatsupcams.com/hls/hr_podstrana01.m3u8"},
     },
+    "hr_podstrana_de": {
+        "name": "hr_podstrana_de",
+        "hls": {"url": "https://cdn-008.whatsupcams.com/hls/hr_podstrana_de.m3u8"},
+    },
     "hr_zgzoo05": {
         "name": "hr_zgzoo05",
         "hls": {"url": "https://cdn-007.whatsupcams.com/hls/hr_zgzoo05.m3u8"},
@@ -83,6 +92,7 @@ _PAGES = {
     _ZOO: _ZOO_HTML,
     _NOCAM: _NOCAM_HTML,
     _DEADAPI: _DEADAPI_HTML,
+    _PODSTRANA_DE: _PODSTRANA_HTML.replace("hr_podstrana01", "hr_podstrana_de"),
 }
 
 
@@ -98,8 +108,9 @@ def test_whatsupcams_sitemap_page_api_discovery() -> None:
     cands = list(WhatsupcamsSource(_FakeFetch()).discover())
     by_url = {c.target_url: c for c in cands}
 
-    # podstrana + zoo survive; the no-player page and the failed-API id drop,
-    # and the cross-sitemap repeat of podstrana collapses to one
+    # podstrana + zoo survive; the no-player page and the failed-API id drop, the
+    # cross-sitemap repeat of podstrana collapses to one, and the German copy of a
+    # page is never read
     assert set(by_url) == {
         "https://cdn-008.whatsupcams.com/hls/hr_podstrana01.m3u8",
         "https://cdn-007.whatsupcams.com/hls/hr_zgzoo05.m3u8",

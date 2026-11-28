@@ -709,8 +709,9 @@ The app is two phases, decoupled by the live catalogue (`app.LiveCatalogue`):
   whoever fetches the manifest (the wetmet shape) → short TTL (180s) + `ozolio.com` in
   `_PROXY_SEGMENT_HOSTS`.
 
-- whatsupcams.com (~1450 Adriatic cams): Yoast `webcams-sitemap*.xml` → cam pages (the
-  JSON-LD `embedUrl`'s `/wgt/<id>/` is the cam id — the snapshot thumbnails also carry
+- whatsupcams.com (~1450 Adriatic cams): Yoast `webcams-sitemap*.xml` → its `/en/` cam
+  pages (the sitemaps list every cam again in six other languages, and the English set
+  holds every cam the others do; the JSON-LD `embedUrl`'s `/wgt/<id>/` is the cam id — the snapshot thumbnails also carry
   ids but include the "nearby cams" strip's, so never anchor on those) → per-id
   `cdn-api/streams/<id>` JSON whose `hls.url` is a **stable, tokenless, open** m3u8
   (`DirectHls`, `hls:` key; no Referer/session anywhere — verified to the segment).

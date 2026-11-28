@@ -63,12 +63,18 @@ class WhatsupcamsSource(HtmlScraperSource[str]):
         pages: dict[str, int | None] = {}
         for sm in thread_imap(self._fetch.get, maps):
             for loc, lastmod in sitemap_lastmods(sm or "").items():
-                # cam pages sit at /en/webcams/<country>/<region>/<town>/<slug>/;
+                # cam pages sit at /en/webcams/<country>/<region>/<town>/<slug>/,
+                # each cam again under every other language (/de/, /hr/, ...), and
                 # the sitemap also lists the bare /en/webcams/ archive page. Anchor to
                 # our own host too: a tampered sitemap must not steer the build-time
                 # fetcher at arbitrary third-party hosts.
-                depth = len(urlsplit(loc).path.strip("/").split("/"))
-                if on_host(loc, "whatsupcams.com") and depth >= _CAM_PAGE_DEPTH:
+                path = urlsplit(loc).path
+                depth = len(path.strip("/").split("/"))
+                if (
+                    on_host(loc, "whatsupcams.com")
+                    and path.startswith("/en/webcams/")
+                    and depth >= _CAM_PAGE_DEPTH
+                ):
                     pages[loc] = newest(pages.get(loc), lastmod)
         return dict(sorted(pages.items()))
 
