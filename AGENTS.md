@@ -790,9 +790,11 @@ The app is two phases, decoupled by the live catalogue (`app.LiveCatalogue`):
   Coverage RAMPS over the first days and carries across a restart; growing counts are
   normal, not an outage. A complete scan is due again in 7 days and drops the cams it
   no longer lists, in the same transaction that stamps it read. One that fell short (a
-  failed list call, or the request ceiling) WARNs, adds its cams to the stored index
-  and is due again in a day: a pacer breaker tripping mid-scan must not leave windy on
-  a partial index for a week, nor a lasting shortfall rescan every refresh. A scan
+  failed list call, or more list calls than its ceiling allows: every grid point's first
+  page is read regardless, and the WARNING says how many calls a complete scan needed)
+  WARNs, adds its cams to the stored index and is due again in a day: a pacer breaker
+  tripping mid-scan must not leave windy on a partial index for a week, nor a lasting
+  shortfall rescan every refresh. A scan
   listing under half the stored index is short the same way until the second scan in
   a row, the cache's index-loss rule counted in scans (`page_index.shrunk_reads`, since
   the refreshes between scans reuse the index). A scan the store can't save is held
