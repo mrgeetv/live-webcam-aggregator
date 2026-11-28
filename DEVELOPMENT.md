@@ -328,12 +328,16 @@ trimmed out of the serving warnings (see *Secrets in logs* below).
 After every refresh the catalogue is re-merged from each source's latest kept cams,
 logging `catalogue merged: <N> entries` at `INFO`.
 
-At startup one `INFO` line says what the store restored; a source whose stored set is
-more than twice its interval old is not served and refreshes first:
+At startup one `INFO` line says what the store restored and when each restored source
+refreshes next (until then it serves its stored cams and logs nothing); a source whose
+stored set is more than twice its interval old is not served and refreshes first:
 
 ```text
-store: loaded explore, skyline, feratel; over age, so starting as new: windy
+store: loaded explore (due now), skyline (due in 21.3h); over age, so starting as new: windy
 ```
+
+A scraper whose refresh a restart cut short keeps the pages it had fetched, so its next
+refresh's page-cache line (see *Page cache*) counts them as not due.
 
 On a first start it says `store: nothing stored yet`.
 

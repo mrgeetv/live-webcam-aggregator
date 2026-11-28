@@ -1528,9 +1528,25 @@ def test_a_set_older_than_twice_its_interval_is_dropped(
         s2 = _restart(db, srcs, clock, merges=merges, intervals=intervals)
     assert {e.source for e in merges[-1]} == {"skyline"}
     assert s2.history["explore"].last_refresh_at is None  # starts as new
-    assert "loaded skyline; over age, so starting as new: explore" in caplog.text
+    assert (
+        "loaded skyline (due in 21.0h); over age, so starting as new: explore"
+    ) in caplog.text
     assert s2.tick() == ["explore"]
     _finish_all(s2, ["explore"])
+
+
+def test_a_restored_source_past_its_interval_says_it_is_due_now(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    db, clock = tmp_path / "s.db", _Clock()
+    srcs: list[Source] = [_Src("explore", _cams("explore", 1))]
+    s = _restart(db, srcs, clock, intervals={"explore": 1})
+    _finish_all(s, s.tick())
+
+    clock.advance(1.5)
+    with caplog.at_level(logging.INFO, logger="webcam-aggregator.catalogue"):
+        _restart(db, srcs, clock, intervals={"explore": 1})
+    assert "store: loaded explore (due now)" in caplog.text
 
 
 def test_a_restart_mid_outage_still_needs_two_bad_refreshes(tmp_path: Path) -> None:

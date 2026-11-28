@@ -602,7 +602,11 @@ class Scheduler:
                     Candidate(title, angle, category, name, page, target, key, rank)
                 )
         self.history.update(restored)
-        loaded = ", ".join(s.name for s in self._sources if s.name in restored)
+        loaded = ", ".join(
+            f"{s.name} ({self._due_in(s.name, now)})"
+            for s in self._sources
+            if s.name in restored
+        )
         aged = ", ".join(s.name for s in self._sources if s.name in stale)
         parts: list[str] = []
         if loaded:
@@ -668,6 +672,10 @@ class Scheduler:
             )
 
         self._store.write(f"{name}'s refresh", write, key=name)
+
+    def _due_in(self, name: str, now: float) -> str:
+        wait = self._due_at(name) - now
+        return "due now" if wait <= 0 else f"due in {wait / 3600:.1f}h"
 
     def _due_at(self, name: str) -> float:
         last = self.history[name].last_refresh_at
