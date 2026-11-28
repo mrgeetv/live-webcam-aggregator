@@ -16,7 +16,7 @@ from webcam_aggregator.sources.base import (
     extract_candidates,
     with_location_parts,
 )
-from webcam_aggregator.sources.page_cache import index_shrank
+from webcam_aggregator.sources.page_cache import SHRUNK_READS, Listing, index_shrank
 
 if TYPE_CHECKING:
     from collections.abc import Iterable
@@ -118,14 +118,12 @@ class _Scan:
     truncated: bool  # the request ceiling cut it short
     failed: int  # list calls that failed or answered garbage
 
-    def shortfall(self, stored: int) -> str | None:
-        """Say how the scan fell short of a complete one, or None if it didn't."""
+    def shortfall(self) -> str | None:
+        """Say how the scan was cut short, or None if it ran to the end."""
         if self.truncated:
             return "stopped at its request ceiling"
         if self.failed:
             return f"had {self.failed} failed list calls"
-        if index_shrank(len(self.titles), stored):
-            return f"listed {len(self.titles)} cams, under half the {stored} stored"
         return None
 
 
@@ -146,6 +144,8 @@ class WindySource(HtmlScraperSource[None]):
     budget: int | None = 3000
     # Each stream page's listed title, for this refresh's page steps.
     _listing: dict[str, str]
+    # When a scan the store failed to save is due, while it is held in memory.
+    _held_due: int | None = None
 
     def _scan(self) -> _Scan:
         """Grid-scan the list API, under the request ceiling."""
@@ -180,34 +180,69 @@ class WindySource(HtmlScraperSource[None]):
 
     @override
     def _page_urls(self) -> dict[str, int | None]:
-        """Return the stored scan until it is due, else a fresh one.
-
-        Only a complete scan may drop the pages it no longer lists; one that fell
-        short adds its pages to the stored ones and is due again sooner.
-        """
+        """Return the stored scan until it is due, else a fresh one."""
         now = int(self._pages.clock())
-        stored, due_at = self._pages.listing()
-        if stored and due_at is not None and now < due_at <= now + _INDEX_MAX_AGE:
-            self._listing = stored
+        if self._held_due is not None and now < self._held_due:
             log.info(
-                "windy: stored index of %d cams; rescan due in %.1f days",
-                len(stored),
-                (due_at - now) / _DAY,
+                "windy: index of %d cams held in memory; rescan due in %.1f days",
+                len(self._listing),
+                (self._held_due - now) / _DAY,
             )
         else:
-            scan = self._scan()
-            short = scan.shortfall(len(stored))
-            if short:
-                log.warning("windy: grid scan %s; keeping the stored index", short)
-            wait = _INDEX_RETRY if short else _INDEX_MAX_AGE
-            self._pages.save_listing(scan.titles, due_at=now + wait)
-            self._listing = stored | scan.titles if short else scan.titles
-            log.info(
-                "windy: grid scan listed %d cams; due again in %.1f days",
-                len(scan.titles),
-                wait / _DAY,
-            )
+            stored = self._pages.listing()
+            due = stored.due_at
+            if stored.titles and due is not None and now < due <= now + _INDEX_MAX_AGE:
+                self._listing = stored.titles
+                log.info(
+                    "windy: stored index of %d cams; rescan due in %.1f days",
+                    len(stored.titles),
+                    (due - now) / _DAY,
+                )
+            else:
+                self._listing = self._rescan(now, stored)
         return dict.fromkeys(sorted(self._listing, key=_cam_id))
+
+    def _rescan(self, now: int, stored: Listing) -> dict[str, str]:
+        """Scan the grid and store it; return the index to crawl.
+
+        Only a complete scan drops the pages it no longer lists, and one listing under
+        half the stored index counts as complete only on the second read in a row. One
+        that fell short adds its pages to the stored ones and is due again sooner.
+        """
+        scan = self._scan()
+        n, before = len(scan.titles), len(stored.titles)
+        shrank = index_shrank(n, before)
+        short = scan.shortfall()
+        # A scan cut short says nothing about the index's size: the count stands.
+        shrunk_reads = stored.shrunk_reads
+        if short is None:
+            shrunk_reads = shrunk_reads + 1 if shrank else 0
+        if shrank and short is None and shrunk_reads < SHRUNK_READS:
+            short = f"listed {n} cams, under half the {before} stored"
+        drop = [] if short else [u for u in stored.titles if u not in scan.titles]
+        if short:
+            log.warning("windy: grid scan %s; dropping none, rescan in a day", short)
+        elif shrank:
+            log.warning(
+                "windy: grid scan listed under half its stored cams %d scans in a "
+                "row; dropping the %d cams it no longer lists",
+                shrunk_reads,
+                len(drop),
+            )
+            shrunk_reads = 0
+        wait = _INDEX_RETRY if short else _INDEX_MAX_AGE
+        saved = self._pages.save_listing(
+            scan.titles, due_at=now + wait, shrunk_reads=shrunk_reads, drop=drop
+        )
+        # A store that can't save it must not cost a full rescan every refresh.
+        self._held_due = None if saved else now + wait
+        log.info(
+            "windy: grid scan listed %d cams; %sdue again in %.1f days",
+            n,
+            "" if saved else "not saved, so held in memory; ",
+            wait / _DAY,
+        )
+        return stored.titles | scan.titles if short else scan.titles
 
     @override
     def _page_meta(self, html: str, url: str) -> tuple[str | None, None]:

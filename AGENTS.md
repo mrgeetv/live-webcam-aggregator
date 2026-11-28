@@ -785,12 +785,16 @@ The app is two phases, decoupled by the live catalogue (`app.LiveCatalogue`):
   fetched up to a 3000 budget per refresh (every 2h, so ~36k stream pages a day).
   Coverage RAMPS over the first days and carries across a restart; growing counts are
   normal, not an outage. A complete scan is due again in 7 days and drops the cams it
-  no longer lists. One that fell short (a failed list call, the request ceiling, or
-  under half the stored index, the cache's index-loss rule) WARNs, adds its cams to the
-  stored index and is due again in a day: a pacer breaker tripping mid-scan must not
-  leave windy on a partial index for a week, nor a lasting shortfall rescan every
-  refresh. The API is internal and unversioned: if windy gates it, the per-source
-  stats/status seam is what will say so.
+  no longer lists, in the same transaction that stamps it read. One that fell short (a
+  failed list call, or the request ceiling) WARNs, adds its cams to the stored index
+  and is due again in a day: a pacer breaker tripping mid-scan must not leave windy on
+  a partial index for a week, nor a lasting shortfall rescan every refresh. A scan
+  listing under half the stored index is short the same way until the second scan in
+  a row, the cache's index-loss rule counted in scans (`page_index.shrunk_reads`, since
+  the refreshes between scans reuse the index). A scan the store can't save is held
+  in memory until due, so a failing store doesn't rescan the grid every refresh. The
+  API is internal and unversioned: if windy gates it, the per-source stats/status seam
+  is what will say so.
 
 **The store** (`store.py`) is a SQLite file at the hard-coded `/data/webcam-aggregator.db`
 holding only re-derivable data, so losing it costs a cold start, never correctness.

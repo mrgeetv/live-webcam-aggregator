@@ -400,6 +400,9 @@ skyline: the last 5 fresh fetches were all refused (blocked?)
 skyline: index lists 300 pages, under half the 6000 it listed before; keeping the records of the pages it left out
 skyline: index has listed under half its pages 2 refreshes in a row; dropping the records of the 5700 pages it left out
 skyline: liveness would evict 900 of 1600 reused page records at once; a probe-side outage? keeping them
+windy: grid scan had 3 failed list calls; dropping none, rescan in a day
+windy: grid scan listed 900 cams, under half the 41230 stored; dropping none, rescan in a day
+windy: grid scan listed under half its stored cams 2 scans in a row; dropping the 40330 cams it no longer lists
 ```
 
 A failed page fetch keeps the page's old record and is retried first next refresh;

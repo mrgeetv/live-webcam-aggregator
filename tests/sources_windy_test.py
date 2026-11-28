@@ -133,9 +133,31 @@ def test_windy_restart_reuses_the_stored_index_and_records(tmp_path: Path) -> No
     clock.now += _DAY
     fetch = _FakeFetch()
     # a restart: a new source on the same DB scans nothing and fetches nothing
-    assert _targets(_windy(fetch, db, clock)) == {_FERATEL, _MALIBU}
+    cams = {c.target_url: c.title for c in _windy(fetch, db, clock).discover()}
+    assert cams == {
+        _FERATEL: "Innsbruck: Bergisel — Austria",
+        _MALIBU: "Malibu Pier — United States",
+    }
     assert fetch.list_fetches == 0
     assert fetch.stream_fetches == []
+
+
+def test_windy_holds_a_scan_the_store_cant_save_until_it_is_due(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    # a lone surrogate is valid JSON but no SQLite text, so the listing write fails
+    unsavable = [*_CAMS[:2], {**_CAMS[2], "title": "Quiet \ud83d"}]
+    db, clock = tmp_path / "s.db", _Clock()
+    fetch = _FakeFetch(unsavable)
+    src = _windy(fetch, db, clock)
+    caplog.set_level(logging.INFO)
+    _targets(src)
+    assert "not saved, so held in memory; due again in 7.0 days" in caplog.text
+    scanned = fetch.list_fetches
+
+    clock.now += _DAY
+    assert _targets(src) == {_FERATEL, _MALIBU}
+    assert fetch.list_fetches == scanned
 
 
 def test_windy_says_whether_it_scanned_the_grid_or_reused_its_index(
@@ -218,6 +240,36 @@ def test_windy_keeps_its_index_when_a_scan_comes_back_near_empty(
     fetch = _FakeFetch()
     _targets(_windy(fetch, db, clock))
     assert fetch.list_fetches > 0
+
+
+def test_windy_drops_what_a_scan_left_out_once_it_comes_back_small_twice(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    db, clock = tmp_path / "s.db", _Clock()
+    _targets(_windy(_FakeFetch(), db, clock))
+    only_feratel = _CAMS[:1]
+
+    clock.now += 7 * _DAY + 1
+    assert _targets(_windy(_FakeFetch(only_feratel), db, clock)) == {
+        _FERATEL,
+        _MALIBU,
+    }
+
+    clock.now += _DAY + 1
+    assert _targets(_windy(_FakeFetch(only_feratel), db, clock)) == {_FERATEL}
+    assert "2 scans in a row; dropping the 2 cams it no longer lists" in caplog.text
+    clock.now += _DAY
+    assert _targets(_windy(_FakeFetch(), db, clock)) == {_FERATEL}
+
+
+def test_windy_keeps_what_two_small_scans_left_out_with_a_full_one_between(
+    tmp_path: Path,
+) -> None:
+    db, clock = tmp_path / "s.db", _Clock()
+    _targets(_windy(_FakeFetch(), db, clock))
+    for cams in (_CAMS[:1], _CAMS, _CAMS[:1]):
+        clock.now += 7 * _DAY + 1
+        assert _targets(_windy(_FakeFetch(cams), db, clock)) == {_FERATEL, _MALIBU}
 
 
 def test_windy_retries_a_scan_cut_short_by_the_request_ceiling_a_day_later(

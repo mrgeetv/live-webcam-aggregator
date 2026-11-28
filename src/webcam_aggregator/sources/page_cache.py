@@ -1,8 +1,9 @@
 """The discovery cache: what each cam page held, so a refresh fetches only some pages.
 
-A scraper's index is read fresh every refresh, but a page is fetched only when it has
-no record (new, evicted, or its sitemap `<lastmod>` is newer than the record) or its
-record is due, up to the source's budget. Every other page's cams come from its
+A scraper's index is read every refresh (one too costly for that is stored and read
+again once due), but a page is fetched only when it has no record (new, evicted, or
+its sitemap `<lastmod>` is newer than the record) or its record is due, up to the
+source's budget. Every other page's cams come from its
 record. A record is derived data, the titled cams a page held, never a response body.
 """
 
@@ -123,6 +124,15 @@ class _Record:
     version: str | None = None
 
 
+@dataclass(frozen=True)
+class Listing:
+    """A source's stored index, for one read less often than its pages are."""
+
+    titles: dict[str, str]  # page URL -> the title the index gives it
+    due_at: int | None  # when to read it again; None if never read
+    shrunk_reads: int  # reads in a row that listed under half the pages before
+
+
 class PageCache:
     """One source's page records in the store: the rows bound to its name.
 
@@ -224,28 +234,38 @@ class PageCache:
         ):
             self._unsaved += 1
 
-    def listing(self) -> tuple[dict[str, str], int | None]:
-        """Return the stored index (page URL -> its listed title) and when it is due.
+    def listing(self) -> Listing:
+        """Return the stored index: each page URL's listed title, and its read state.
 
         For a source whose index costs too much to read every refresh: it reads it
         again once it is due, and hands `crawl` this one meanwhile.
         """
         if self._store is None:
-            return {}, None
+            return Listing({}, None, 0)
         rows = self._store.read(
             "SELECT page_url, listed_title FROM page WHERE source = ?", (self.source,)
         )
-        due = self._store.read(
-            "SELECT due_at FROM page_index WHERE source = ?", (self.source,)
+        state = self._store.read(
+            "SELECT due_at, shrunk_reads FROM page_index WHERE source = ?",
+            (self.source,),
         )
         # An unreadable listing reads as none: the source reads its index afresh.
-        return {u: t or "" for u, t in rows or []}, due[0][0] if due else None
+        due, shrunk = state[0] if state else (None, 0)
+        return Listing({u: t or "" for u, t in rows or []}, due, shrunk)
 
-    def save_listing(self, titles: Mapping[str, str], *, due_at: int) -> None:
+    def save_listing(
+        self,
+        titles: Mapping[str, str],
+        *,
+        due_at: int,
+        shrunk_reads: int,
+        drop: Collection[str] = (),
+    ) -> bool:
         """Store an index read's pages and titles, and when to read it again.
 
-        The due time is saved only once every page is, so a failed write leaves the
-        index due rather than marking a partial one read.
+        `drop` is the pages it no longer lists, deleted with their records. The read
+        state (and the drop) is saved only once every page is, so a failed write leaves
+        the index due rather than marking a partial one read. Returns whether it was.
         """
         unsaved = self._unsaved
         rows = list(titles.items())
@@ -261,16 +281,23 @@ class PageCache:
                 )
 
             self._write("page listing", write)
-        if self._unsaved == unsaved:
+        if self._unsaved != unsaved:
+            return False
 
-            def stamp(tx: Tx) -> None:
-                tx.execute(
-                    "INSERT INTO page_index (source, due_at) VALUES (?, ?) "
-                    "ON CONFLICT (source) DO UPDATE SET due_at = excluded.due_at",
-                    (self.source, due_at),
-                )
+        def stamp(tx: Tx) -> None:
+            tx.executemany(
+                "DELETE FROM page WHERE source = ? AND page_url = ?",
+                ((self.source, u) for u in drop),
+            )
+            tx.execute(
+                "INSERT INTO page_index (source, due_at, shrunk_reads) "
+                "VALUES (?, ?, ?) ON CONFLICT (source) DO UPDATE SET "
+                "due_at = excluded.due_at, shrunk_reads = excluded.shrunk_reads",
+                (self.source, due_at, shrunk_reads),
+            )
 
-            self._write("page listing", stamp)
+        self._write("page listing", stamp)
+        return self._unsaved == unsaved
 
     def save_index(self, listed: list[str], missing: list[str]) -> None:
         """Add the pages new to the index, and delete the rows of those it dropped."""
@@ -354,7 +381,6 @@ class PageCache:
         this refresh selects. Each record commits as its page is taken, so a refresh cut
         short keeps the pages it got through.
         """
-        self._unsaved = 0
         r = _Crawl(self, index, max_age_seconds, version, complete=complete)
         self._reused = r.reused
         selected = r.select(budget)
@@ -392,6 +418,7 @@ class PageCache:
                 self._unsaved,
                 self.source,
             )
+        self._unsaved = 0
 
     def evict(self, dead: Collection[str], offline: Collection[str]) -> None:
         """Act on liveness for the records the last crawl reused.
@@ -478,9 +505,9 @@ _TELLING_PAGES = 5
 _OFFLINE_RECHECK = 86400
 # A fresh index listing fewer than this share of the pages listed last time is broken.
 _INDEX_KEEP_SHARE = 0.5
-# Refreshes in a row an index must stay that small before it is believed, as the
+# Reads in a row an index must stay that small before it is believed, as the
 # empty-guard takes two bad refreshes to accept a collapse.
-_SHRUNK_REFRESHES = 2
+SHRUNK_READS = 2
 
 
 def index_shrank(listed: int, before: int) -> bool:
@@ -535,7 +562,7 @@ class _Crawl:
         cache = self._cache
         shrank = bool(missing) and index_shrank(len(self._index), len(self._records))
         cache.shrunk_streak = cache.shrunk_streak + 1 if shrank else 0
-        if shrank and cache.shrunk_streak < _SHRUNK_REFRESHES:
+        if shrank and cache.shrunk_streak < SHRUNK_READS:
             log.warning(
                 "%s: index lists %d pages, under half the %d it listed before; "
                 "keeping the records of the pages it left out",

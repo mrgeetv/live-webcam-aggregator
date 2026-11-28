@@ -69,11 +69,13 @@ MIGRATIONS: tuple[tuple[str, ...], ...] = (
         # The name a source's own index gives a page, for an index read less often
         # than the pages it lists (windy's grid scan).
         "ALTER TABLE page ADD COLUMN listed_title TEXT",
-        # When that index is due to be read again. Its own table, since a `source`
-        # row exists only once a refresh has been accepted.
+        # When that index is due to be read again, and how many reads in a row came
+        # back under half its size. Its own table, since a `source` row exists only
+        # once a refresh has been accepted.
         """CREATE TABLE page_index (
             source TEXT PRIMARY KEY,
-            due_at INTEGER NOT NULL
+            due_at INTEGER NOT NULL,
+            shrunk_reads INTEGER NOT NULL DEFAULT 0
         ) STRICT""",
     ),
 )
