@@ -483,7 +483,8 @@ def _curl(exc: curl_requests.exceptions.RequestException) -> requests.RequestExc
         (
             lambda: _curl(
                 curl_requests.exceptions.Timeout(
-                    "Connection timed out after 5001 milliseconds",
+                    "Failed to perform, curl: (28) "
+                    "Connection timed out after 5001 milliseconds.",
                     CurlECode.OPERATION_TIMEDOUT,
                 )
             ),
@@ -503,7 +504,8 @@ def _curl(exc: curl_requests.exceptions.RequestException) -> requests.RequestExc
         (
             lambda: _curl(
                 curl_requests.exceptions.Timeout(
-                    "Operation timed out after 20000 milliseconds",
+                    "Failed to perform, curl: (28) "
+                    "Operation timed out after 20000 milliseconds.",
                     CurlECode.OPERATION_TIMEDOUT,
                 )
             ),
@@ -537,8 +539,9 @@ def test_only_a_failed_connect_strikes_its_host(
     assert ("h.example" in p.drain()) is strikes
 
 
+@pytest.mark.parametrize("status", [200, 404])
 def test_a_host_that_drops_some_connects_keeps_serving(
-    monkeypatch: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch, status: int
 ) -> None:
     # one bad A record of several, or a stall: answers in between mean it is alive
     _addrinfo(monkeypatch)
@@ -549,7 +552,7 @@ def test_a_host_that_drops_some_connects_keeps_serving(
         n[0] += 1
         if n[0] % 3 == 0:
             raise requests.ConnectTimeout
-        return _Resp(200)
+        return _Resp(status)  # any answer proves the host takes connections
 
     monkeypatch.setattr("requests.Session.get", _flaky)
     s = FetchStats()

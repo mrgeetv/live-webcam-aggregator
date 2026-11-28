@@ -464,14 +464,13 @@ def _as_requests_error(
 ) -> requests.RequestException:
     """Map a curl_cffi failure onto the requests exception `_classify` labels.
 
-    Timeout is checked first, as in `_classify`: curl_cffi's ConnectTimeout is both.
+    libcurl reports a connect timeout and a transfer timeout alike (code 28, raised
+    as Timeout), so only the message tells them apart.
     """
     request = requests.Request(method, url)
     msg = str(exc)
-    # libcurl reports a connect timeout and a transfer timeout under one code (28);
-    # only its message says which phase timed out.
     if isinstance(exc, curl_requests.exceptions.Timeout):
-        if msg.startswith("Connection timed out"):
+        if "Connection timed out" in msg:
             return requests.ConnectTimeout(msg, request=request)
         return requests.Timeout(msg, request=request)
     if exc.code == CurlECode.COULDNT_CONNECT:
@@ -669,7 +668,7 @@ class _HostPace:
     quiet_since: float = 0.0  # decay anchor: quiet time accrues from here
     penalties: int = 0
     backoff_seconds: float = 0.0  # thread-seconds slept behind this host's gate
-    answered: bool = False  # a request succeeded since the last failed connect
+    answered: bool = False  # a response came since the last failed connect
 
 
 class HostPacer:
@@ -799,7 +798,7 @@ class HostPacer:
             self._sleep(wait)
 
     def answered(self, host: str) -> None:
-        """Record that a request to `host` succeeded (a host we track only)."""
+        """Record that `host` answered a request, any status (a host we track only)."""
         if host in self._hosts:
             with self._lock:
                 s = self._hosts.get(host)
@@ -1025,7 +1024,7 @@ class Fetcher:
                 time.sleep(2**attempt)
             else:
                 time.sleep(self._delay)
-                self._record_ok(host)
+                self._stats.record(host, OK)
                 return body, OK
         self._stats.record(host, outcome)
         return None, outcome
@@ -1094,20 +1093,21 @@ class Fetcher:
             f"http-{resp.status_code}",
         )
 
-    def _record_ok(self, host: str) -> None:
-        self._stats.record(host, OK)
-        if self._pacer is not None:
-            self._pacer.answered(host)
-
     @contextlib.contextmanager
     def _strike_failed_connect(self, host: str, gen: int) -> Generator[None]:
-        """Strike `host` when the request in this block fails to connect."""
+        """Strike `host` when the request in this block fails to connect.
+
+        Any response, an error status or a redirect included, proves the host takes
+        connections, which is all a failed connect is weighed against.
+        """
         try:
             yield
         except requests.RequestException as exc:
             if _connect_failed(exc):
                 self._strike(host, gen, None, "connect failed", silent=True)
             raise
+        if self._pacer is not None:
+            self._pacer.answered(host)
 
     def _strike(
         self,
@@ -1238,7 +1238,7 @@ class Fetcher:
                         self._penalise_if_shedding(resp, host, gen)
                     resp.raise_for_status()
                     raw = _read_capped(resp, MAX_BYTES, host)
-                    self._record_ok(host)
+                    self._stats.record(host, OK)
                     # Politeness delay after the body, like get(): sleeping
                     # mid-response would hold the connection through the sleep.
                     time.sleep(self._delay)

@@ -59,7 +59,7 @@ Configure these in your `.env` file or pass directly to docker-compose.
 | `MAX_PARALLEL_SOURCES` | `4` | How many source refreshes (discover + liveness) run at once (min 1); total concurrency ≈ this × `SCRAPE_WORKERS` |
 | `PROXY_YOUTUBE` | `false` | `true` proxies YouTube through the server (survives the ~6h token expiry, trims DVR to the live edge); `false` (default) redirects players direct to YouTube (lower latency, stops at token expiry; a player retrying a stream that failed gets a freshly resolved one) |
 | `PUBLIC_BASE_URL` | `http://localhost:8000` | Base URL used in playlist and manifest links |
-| `SCRAPE_WORKERS` | `min(16, cpu×4)` | Per-source concurrency for scraping + liveness; refreshes also run in parallel, so peak concurrency ≈ this × the number running at once. A host answering 429/503 is backed off adaptively (see *Per-host pacing*), so the effective rate to that host can drop below what this implies |
+| `SCRAPE_WORKERS` | `min(16, cpu×4)` | Per-source concurrency for scraping + liveness; refreshes also run in parallel, so peak concurrency ≈ this × the number running at once. A host answering 429/503, or refusing connections, is backed off adaptively (see *Per-host pacing*), so the effective rate to that host can drop below what this implies |
 | `SOURCE_BUDGET` | (none) | `name=pages,…` caps on a page-scraping source's fresh cam-page fetches per refresh (its `budget`, uncapped by default except windy's 3000); an unknown name, a source off the page cache, or a bad value warns and that source keeps its default |
 | `SOURCE_INTERVAL_HOURS` | per source | `name=hours,…` overrides of each source's refresh interval (its `interval_hours`); an unknown name or bad value warns and that source keeps its default |
 | `SEARCH_QUERY` | built-in webcam query | YouTube search terms (`\|`=OR, space=AND, `-`=exclude) |
@@ -501,7 +501,9 @@ re-selecting the cam fixes it. Under a leash that only buys another short play.
 Every build-side fetcher (the source scrapers, the liveness resolver, the manifest
 probe) shares one reactive per-host pacer. It does nothing until a host answers
 **429/503**, or stops taking connections (a connect that is refused or never
-completes: connects time out after 5s, inside the 20s read timeout); from then on requests to that host are spaced (halving the rate per
+completes: connects time out after 5s, inside the 20s read timeout; a failed connect
+counts only if the host has answered nothing since the last one, so one that drops
+a few still serves the rest); from then on requests to that host are spaced (halving the rate per
 consecutive shedding episode) and retries are gated past a growing cooldown window,
 so a rate-limited fetch usually **succeeds on its retry** instead of firing straight
 back into the burst and losing the cam. Sustained shedding escalates: once a wait
