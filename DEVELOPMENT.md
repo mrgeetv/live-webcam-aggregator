@@ -60,7 +60,7 @@ Configure these in your `.env` file or pass directly to docker-compose.
 | `PROXY_YOUTUBE` | `false` | `true` proxies YouTube through the server (survives the ~6h token expiry, trims DVR to the live edge); `false` (default) redirects players direct to YouTube (lower latency, stops at token expiry; a player retrying a stream that failed gets a freshly resolved one) |
 | `PUBLIC_BASE_URL` | `http://localhost:8000` | Base URL used in playlist and manifest links |
 | `SCRAPE_WORKERS` | `min(16, cpu×4)` | Per-source concurrency for scraping + liveness; refreshes also run in parallel, so peak concurrency ≈ this × the number running at once. A host answering 429/503 is backed off adaptively (see *Per-host pacing*), so the effective rate to that host can drop below what this implies |
-| `SOURCE_BUDGET` | (none) | `name=pages,…` caps on a page-scraping source's fresh cam-page fetches per refresh (its `budget`, uncapped by default); an unknown name, a source off the page cache, or a bad value warns and that source keeps its default |
+| `SOURCE_BUDGET` | (none) | `name=pages,…` caps on a page-scraping source's fresh cam-page fetches per refresh (its `budget`, uncapped by default except windy's 3000); an unknown name, a source off the page cache, or a bad value warns and that source keeps its default |
 | `SOURCE_INTERVAL_HOURS` | per source | `name=hours,…` overrides of each source's refresh interval (its `interval_hours`); an unknown name or bad value warns and that source keeps its default |
 | `SEARCH_QUERY` | built-in webcam query | YouTube search terms (`\|`=OR, space=AND, `-`=exclude) |
 | `YOUTUBE_API_KEY` | (required) | YouTube Data API v3 key |
@@ -382,8 +382,16 @@ days), evicted (a reused record whose cam failed liveness as `dead-manifest` or
 `resolve-failed`) or made by an older `record_version`; the rest serve from their
 records. A reused page whose cams are all `yt-offline` is due again within a day. So
 after the first refresh a source's `fetched` counts are a fraction of its page count,
-and that's normal. Guards stop a block emptying the records, each logging a `WARNING`
-on the source:
+and that's normal. Each refresh says where its pages went at `INFO` (pages over the
+budget wait for a later refresh; an early stop, below, adds its count), and windy
+says whether it rescanned its grid or reused the stored index:
+
+```text
+skyline: 6000 pages listed — 412 fetched, 5588 not due, 0 due but over budget
+windy: stored index of 41230 cams; rescan due in 4.2 days
+```
+
+Guards stop a block emptying the records, each logging a `WARNING` on the source:
 
 ```text
 skyline: 12 fetched pages came back empty while no page showed cams; a soft block? keeping their records
@@ -392,6 +400,9 @@ skyline: the last 5 fresh fetches were all refused (blocked?)
 skyline: index lists 300 pages, under half the 6000 it listed before; keeping the records of the pages it left out
 skyline: index has listed under half its pages 2 refreshes in a row; dropping the records of the 5700 pages it left out
 skyline: liveness would evict 900 of 1600 reused page records at once; a probe-side outage? keeping them
+windy: grid scan had 3 failed list calls; dropping none, rescan in a day
+windy: grid scan listed 900 cams, under half the 41230 stored; dropping none, rescan in a day
+windy: grid scan listed under half its stored cams 2 scans in a row; dropping the 40330 cams it no longer lists
 ```
 
 A failed page fetch keeps the page's old record and is retried first next refresh;

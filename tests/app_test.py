@@ -361,7 +361,8 @@ def test_each_source_refreshes_on_its_declared_interval(tmp_path: Path) -> None:
     daily = {"skyline", "tomarigi"}
     assert {n for n, h in intervals.items() if h == 1} == hourly
     assert {n for n, h in intervals.items() if h == 24} == daily
-    rest = set(intervals) - hourly - daily
+    assert intervals["windy"] == 2
+    rest = set(intervals) - hourly - daily - {"windy"}
     assert rest
     assert all(intervals[n] == 6 for n in rest)
 

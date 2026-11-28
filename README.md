@@ -38,8 +38,7 @@ stream is actually played.
 
 The same camera found on more than one source is merged into a single channel. A
 typical catalogue holds around **11000–12000 live channels** once every source is
-warm (windy.com's share ramps up over the first couple of days of refreshes, and
-again after each restart), varying
+warm (windy.com's share ramps up over its first few days of refreshes), varying
 with how many cams are actually up and with `EXCLUDE_CATEGORIES`.
 
 ## How it works
@@ -250,7 +249,7 @@ All via environment variables (see `.env.example`):
 | `PROXY_YOUTUBE` | `false` | `false` redirects players straight to YouTube (lower latency, but playback stops when YouTube's ~6h stream token expires — reselect to resume; a player retrying a stream that failed gets a freshly resolved one). `true` proxies YouTube through the server so it keeps playing past that, at a small latency cost |
 | `PUBLIC_BASE_URL` | `http://localhost:8000` | Externally-reachable base for the emitted URLs |
 | `SCRAPE_WORKERS` | `min(16, cpu×4)` | Per-source concurrency for scraping + liveness during a refresh (refreshes also run concurrently). Lower it to reduce peak memory (at the cost of slower refreshes). A host that starts rate-limiting (429/503) is backed off adaptively per host, so the effective rate to that host can drop below what this implies |
-| `SOURCE_BUDGET` | (none) | Cap a page-scraping source's cam-page fetches per refresh: `name=pages,…`, e.g. `cxtvlive=120`, so a site that limits requests is crawled in slices (the rest of its pages serve from their records). An unknown name, a source that doesn't scrape pages, or a bad value logs a warning and that source keeps its default (uncapped) |
+| `SOURCE_BUDGET` | (none) | Cap a page-scraping source's cam-page fetches per refresh: `name=pages,…`, e.g. `cxtvlive=120`, so a site that limits requests is crawled in slices (the rest of its pages serve from their records). An unknown name, a source that doesn't scrape pages, or a bad value logs a warning and that source keeps its default (uncapped, except windy's 3000) |
 | `SOURCE_INTERVAL_HOURS` | per source | Override sources' refresh intervals: `name=hours,…`, e.g. `skyline=48,explore=0.5` (names as in `/health`). An unknown name or bad value logs a warning and that source keeps its default |
 | `SEARCH_QUERY` | built-in webcam query | YouTube search terms (`\|`=OR, space=AND, `-`=exclude) |
 | `YOUTUBE_API_KEY` | (required) | YouTube Data API v3 key |
