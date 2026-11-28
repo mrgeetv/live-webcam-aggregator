@@ -178,3 +178,52 @@ def test_a_page_whose_lastmod_moves_on_is_fetched_again(tmp_path: Path) -> None:
 
     assert sorted(c.target_url for c in src.discover()) == first
     assert site.fetched == [_PODSTRANA, f"{_API}hr_podstrana01"]
+
+
+# The page's player is the Elementor shortcode widget; the description below it can
+# link a YouTube channel or embed a promo, which are not the cam.
+def _slot_page(player: str) -> str:
+    return (
+        '<meta property="og:title" content="Torremolinos Bajondillo" />'
+        '<div class="elementor-element wuc-player elementor-widget '
+        'elementor-widget-shortcode" data-id="1" data-widget_type="shortcode.default">'
+        f'<div class="elementor-shortcode">{player}</div></div>'
+        '<div class="elementor-element" data-widget_type="text-editor.default">'
+        "Live stream by the "
+        '<a href="https://www.youtube.com/@SomeChannel">Some Channel</a> '
+        '<iframe src="https://www.youtube.com/embed/PROMOpromo1"></iframe></div>'
+    )
+
+
+def test_a_page_with_another_providers_player_yields_that_player_only() -> None:
+    yt = f"{_SITE}/en/webcams/spain/malaga/torremolinos/bajondillo/"
+    hls = f"{_SITE}/en/webcams/bosnia/herzegovina/mostar/old-bridge/"
+    empty = f"{_SITE}/en/webcams/croatia/dubrovnik/slivno/peljesac-bridge/"
+    retired = f"{_SITE}/en/webcams/albania/durres/durres/iliria-square/"
+    pages = {
+        "https://www.whatsupcams.com/en/sitemap_index.xml": _SITEMAP_INDEX,
+        "https://www.whatsupcams.com/en/webcams-sitemap.xml": "<urlset>"
+        + "".join(f"<url><loc>{u}</loc></url>" for u in (yt, hls, empty, retired))
+        + "</urlset>",
+        "https://www.whatsupcams.com/en/webcams-sitemap2.xml": "<urlset></urlset>",
+        yt: _slot_page('<iframe src="https://www.youtube.com/embed/xaE9EsTfsKk">'),
+        hls: _slot_page(
+            '<video class="video-js"><source src="https://cdn.example/mostar.m3u8" '
+            'type="application/x-mpegURL" /></video>'
+        ),
+        empty: _slot_page(""),
+        retired: _slot_page(
+            '<iframe src="https://services.whatsupcams.com/wgt/al_durres01"></iframe>'
+        ),
+    }
+
+    class _Fetch:
+        def get(self, url: str, _timeout: float = 20.0) -> str | None:
+            return pages.get(url)  # the stream API knows no id: 404
+
+    cams = list(WhatsupcamsSource(_Fetch()).discover())
+
+    assert sorted((c.source_page_url, c.target_url) for c in cams) == [
+        (hls, "https://cdn.example/mostar.m3u8"),
+        (yt, "https://www.youtube.com/watch?v=xaE9EsTfsKk"),
+    ]

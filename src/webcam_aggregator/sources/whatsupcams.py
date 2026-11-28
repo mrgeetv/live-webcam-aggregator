@@ -13,6 +13,7 @@ from webcam_aggregator.models import Candidate
 from webcam_aggregator.sources.base import (
     HtmlScraperSource,
     decode_entities,
+    extract_candidates,
     newest,
     predisc_key,
     sitemap_lastmods,
@@ -36,21 +37,39 @@ _OG_TITLE = re.compile(r'property="og:title" content="([^"]+)"')
 # no Referer, no session binding; served by DirectHls). The cdn-0NN host varies
 # per cam, so the URL cannot be derived from the id — this API is the mapping.
 _API = "https://www.whatsupcams.com/cdn-api/streams/"
+# The page's player is this Elementor shortcode widget, up to the next widget. A page
+# without a wgt cam carries another provider's player there (YouTube, an m3u8,
+# ipcamlive, feratel); the description below it can link a YouTube channel or embed a
+# promo, which are not the cam, so only the player is read for those.
+_PLAYER = "wuc-player elementor-widget"
+_WIDGET = "data-widget_type="
 # Path segments in a cam page URL: en/webcams/<country>/<region>/<town>/<slug>.
 _CAM_PAGE_DEPTH = 6
+
+
+def _player(html: str) -> str:
+    """Return the page's player widget, or "" if it has none."""
+    start = html.find(_PLAYER)
+    if start < 0:
+        return ""
+    own = html.find(_WIDGET, start)  # the player's own attribute
+    end = -1 if own < 0 else html.find(_WIDGET, own + len(_WIDGET))
+    return html[start:] if end < 0 else html[start:end]
 
 
 class WhatsupcamsSource(HtmlScraperSource[str]):
     """whatsupcams.com: a Croatian-run, Adriatic-heavy network of cams.
 
     Yoast sitemap -> per-cam pages (cam id + title) -> per-id CDN API (direct open HLS),
-    the API call being the page's second hop. A page without a wgt embed id isn't a cam
-    page and drops; an id whose API fetch fails drops. No per-cam category in the page
-    -> "Other" (title fallback).
+    the API call being the page's second hop; an id the API answers 404 is a retired
+    cam. A page without a wgt id carries another provider's player, read with the
+    standard ladder from the player widget alone. No per-cam category in the page ->
+    "Other" (title fallback).
     """
 
     name: str = "whatsupcams"
     interval_hours: float = 6
+    record_version: int = 2
 
     @override
     def _page_urls(self) -> dict[str, int | None]:
@@ -88,6 +107,7 @@ class WhatsupcamsSource(HtmlScraperSource[str]):
     def _candidates(self, html: str, url: str) -> Iterator[Candidate]:
         m = _WGT_ID.search(html)
         if not m:
+            yield from extract_candidates(_player(html), page_url=url, source=self.name)
             return
         try:
             data = json.loads(self._fetch.get(_API + m.group(1)) or "")
