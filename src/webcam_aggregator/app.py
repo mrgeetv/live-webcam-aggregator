@@ -32,6 +32,7 @@ from webcam_aggregator.extractors.beachcam import BeachcamResolver
 from webcam_aggregator.extractors.direct_hls import DirectHls
 from webcam_aggregator.extractors.earthcam import EarthcamResolver
 from webcam_aggregator.extractors.hdontap import HdontapResolver
+from webcam_aggregator.extractors.in2thebeach import In2thebeachResolver
 from webcam_aggregator.extractors.ipcamlive import IpcamliveResolver, is_alias_page
 from webcam_aggregator.extractors.metatag import MetaTagExtractor
 from webcam_aggregator.extractors.ozolio import OzolioResolver
@@ -202,6 +203,13 @@ def build_registry(extractors: dict[str, Extractor]) -> Registry:
                 on_host(u, "api.wetmet.net") and _path(u) == "/widgets/stream/frame.php"
             ),
             "wetmet",
+        ),
+        (
+            lambda u: (
+                on_host(u, "in2thebeach.es")
+                and _path(u).startswith("/callbacks/camviewer")
+            ),
+            "in2thebeach",
         ),
         (
             lambda u: (
@@ -657,6 +665,7 @@ def _build_resolvers(
             "skyline": SkylineResolver(rget),
             "earthcam": EarthcamResolver(rget),
             "wetmet": WetmetResolver(rget),
+            "in2thebeach": In2thebeachResolver(rget),
             "hdontap": HdontapResolver(rget),
             "ozolio": OzolioResolver(rget),
             "viewsurf": ViewsurfResolver(rget),

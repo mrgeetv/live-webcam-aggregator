@@ -20,6 +20,7 @@ _EXTRACTORS: dict[str, Extractor] = {
         "skyline",
         "earthcam",
         "wetmet",
+        "in2thebeach",
         "hdontap",
         "ozolio",
         "viewsurf",
@@ -121,6 +122,14 @@ def test_wetmet_direct_m3u8_still_routes_to_direct() -> None:
     )
 
 
+def test_in2thebeach_camviewer_routes_to_its_resolver() -> None:
+    for host in ("in2thebeach.es", "en.in2thebeach.es"):
+        assert (
+            _route(f"https://{host}/callbacks/camviewer_ext2.php?id=17")
+            == "in2thebeach"
+        )
+
+
 def test_beachcam_playlist_routes_to_its_token_resolver() -> None:
     """A bare iol.pt m3u8 answers 403; only the resolver's token makes it play."""
     bare = "https://video-auth1.iol.pt/auth-beachcam/alvor/playlist.m3u8"
@@ -135,6 +144,7 @@ def test_beachcam_playlist_routes_to_its_token_resolver() -> None:
         ("balticlivecam.com/cameras/x/", "baltic"),
         ("ipcamlive.com/player/player.php?alias=x", "ipcamlive"),
         ("api.wetmet.net/widgets/stream/frame.php?uid=1", "wetmet"),
+        ("in2thebeach.es/callbacks/camviewer_ext2.php?id=1", "in2thebeach"),
         ("www.skylinewebcams.com/en/webcam/italia/x/cam.html", "skyline"),
         ("www.earthcam.com/usa/x/?cam=y", "earthcam"),
         ("www.twitch.tv/somechannel", "ytdlp"),

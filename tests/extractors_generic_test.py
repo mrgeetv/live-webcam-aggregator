@@ -6,6 +6,7 @@ import pytest
 from yt_dlp import YoutubeDL
 
 from webcam_aggregator.extractors.direct_hls import DirectHls
+from webcam_aggregator.extractors.in2thebeach import In2thebeachResolver
 from webcam_aggregator.extractors.metatag import MetaTagExtractor
 from webcam_aggregator.extractors.wetmet import WetmetResolver
 from webcam_aggregator.extractors.ytdlp import YtDlpExtractor
@@ -172,6 +173,30 @@ def test_ytdlp_failure_names_the_reason_not_the_video(
         with pytest.raises(ValueError, match="yt-dlp failed") as exc:
             YtDlpExtractor().resolve(target)
         assert str(exc.value) == expected
+
+
+_CAMVIEWER = "https://en.in2thebeach.es/callbacks/camviewer_ext2.php?id=17"
+
+
+def test_in2thebeach_reads_the_stream_its_camviewer_loads() -> None:
+    """The fixture mirrors the real page: the player function, then its one call."""
+    body = (
+        "function loadWebcam($src, $parentelement, $poster='/logoHD.png') {\n"
+        "\tplayer.src( {src: $src, type: 'application/x-mpegURL'} );\n}\n"
+        "//\tloadWebcam(urlParams.get('src'), document.getElementById(\"camview\"));\n"
+        "loadWebcam('https://camserver2.in2thebeach.es/streams/loscharcones1/index.m3u8',"
+        " document.getElementById(\"camview\"), '/assets/images/logo.png', true);\n"
+    )
+    out = In2thebeachResolver(lambda _u: body).resolve(_CAMVIEWER)
+    assert (
+        out.url == "https://camserver2.in2thebeach.es/streams/loscharcones1/index.m3u8"
+    )
+    assert out.stream_type == "hls"
+
+
+def test_in2thebeach_camviewer_without_a_stream_raises() -> None:
+    with pytest.raises(ValueError, match="no stream"):
+        In2thebeachResolver(lambda _u: "<html>gone</html>").resolve(_CAMVIEWER)
 
 
 def test_wetmet_extracts_the_player_script_url() -> None:

@@ -1606,6 +1606,10 @@ def test_loggable_keeps_host_and_path_for_diagnosis() -> None:
             "https://api.wetmet.net/widgets/stream/frame.php?uid=ab12",
         ),
         (
+            "https://en.in2thebeach.es/callbacks/camviewer_ext2.php?id=17",
+            "https://en.in2thebeach.es/callbacks/camviewer_ext2.php?id=17",
+        ),
+        (
             "https://platforms5.joada.net/embeded/embeded.html?uuid=u-1&type=live",
             "https://platforms5.joada.net/embeded/embeded.html?uuid=u-1",
         ),

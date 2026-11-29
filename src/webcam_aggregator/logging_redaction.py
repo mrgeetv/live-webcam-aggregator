@@ -37,6 +37,7 @@ _ID_PARAMS = {
     "alias": "ipcamlive.com",  # player.php?alias=<alias>
     "uid": "wetmet.net",  # widgets/stream/frame.php?uid=<id>
     "uuid": "joada.net",  # viewsurf's embeded.html?uuid=<id>
+    "id": "in2thebeach.es",  # callbacks/camviewer_ext2.php?id=<n>
 }
 
 
