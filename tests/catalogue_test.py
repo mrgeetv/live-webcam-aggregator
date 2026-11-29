@@ -1845,3 +1845,25 @@ def test_a_restart_keeps_a_merged_cam_id_when_its_winning_copy_is_over_age(
     _restart(db, srcs, clock, merges=after, intervals=intervals)
     assert [e.source for e in after[0]] == ["youtube-api"]
     assert _id_of_shared(after[0]) == _id_of_shared(first[-1])
+
+
+def test_a_merged_cam_keeps_its_id_when_every_copy_is_over_age_at_a_restart(
+    tmp_path: Path,
+) -> None:
+    db = tmp_path / "s.db"
+    clock = _Clock()
+    srcs: list[Source] = [
+        _Src("explore", _cams("explore", 1)),
+        _Src("youtube-api", [_shared("youtube-api")]),
+        _Src("worldcams", [_shared("worldcams")]),
+    ]
+    intervals = {"explore": 6, "youtube-api": 1, "worldcams": 1}
+    first: list[list[CatalogueEntry]] = []
+    s = _restart(db, srcs, clock, merges=first, intervals=intervals)
+    _finish_all(s, s.tick())
+
+    clock.advance(3)  # both copies' sets are over age; explore's is not
+    after: list[list[CatalogueEntry]] = []
+    s2 = _restart(db, srcs, clock, merges=after, intervals=intervals)
+    _finish_all(s2, s2.tick())
+    assert _id_of_shared(after[-1]) == _id_of_shared(first[-1])

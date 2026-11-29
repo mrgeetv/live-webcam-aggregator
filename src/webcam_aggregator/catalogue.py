@@ -37,6 +37,11 @@ AGREE_TO_ACCEPT = 2
 # A source whose last refresh finished this many intervals ago is stale: /health
 # calls it overdue, and a restart drops its stored kept set rather than serve it.
 STALE_INTERVALS = 2
+# How long a gone copy's alias is kept, so its cam's id survives every copy being
+# away at once (a restart dropping each over-age set); last_seen is restamped at most
+# once a day, so a merge rewrites only the aliases that changed.
+ALIAS_KEEP_SECONDS = 7 * 86400
+_ALIAS_RESTAMP_SECONDS = 86400
 _NO_EXCLUDE: frozenset[str] = (
     frozenset()
 )  # default arg (basedpyright: no call in default)
@@ -506,8 +511,8 @@ class Scheduler:
     _fetch_stats: Callable[[str], dict[str, dict[str, int]]] | None
     _clock: Callable[[], float]
     _store: Store
-    _aliases: dict[str, str]
-    _stored_aliases: dict[str, str]
+    _aliases: dict[str, tuple[str, int]]
+    _stored_aliases: dict[str, tuple[str, int]]
     _verdicts: VerdictTable
     _yt_lock: threading.Lock
     _running: set[str]
@@ -557,22 +562,42 @@ class Scheduler:
         if self._load():
             self._merge()
 
-    def _load_aliases(self) -> dict[str, str]:
-        rows = self._store.read("SELECT copy_id, cam_id FROM cam_alias") or []
-        return dict(rows)
+    def _load_aliases(self) -> dict[str, tuple[str, int]]:
+        rows = self._store.read("SELECT copy_id, cam_id, last_seen FROM cam_alias")
+        return {copy: (cam, seen) for copy, cam, seen in rows or []}
+
+    def _keep_aliases(self, present: dict[str, str]) -> None:
+        now = int(self._clock())
+        kept = {
+            copy: alias
+            for copy, alias in self._aliases.items()
+            if copy not in present and now - alias[1] <= ALIAS_KEEP_SECONDS
+        }
+        for copy, cam in present.items():
+            old = self._aliases.get(copy)
+            if (
+                old is not None
+                and old[0] == cam
+                and now - old[1] < _ALIAS_RESTAMP_SECONDS
+            ):
+                kept[copy] = old
+            else:
+                kept[copy] = (cam, now)
+        self._aliases = kept
 
     def _save_aliases(self) -> None:
         new, old = self._aliases, self._stored_aliases
         gone = [(k,) for k in old.keys() - new.keys()]
-        changed = [(k, v) for k, v in new.items() if old.get(k) != v]
+        changed = [(k, *v) for k, v in new.items() if old.get(k) != v]
         if not gone and not changed:
             return
 
         def write(tx: Tx) -> None:
             tx.executemany("DELETE FROM cam_alias WHERE copy_id = ?", gone)
             tx.executemany(
-                "INSERT INTO cam_alias (copy_id, cam_id) VALUES (?, ?) "
-                "ON CONFLICT (copy_id) DO UPDATE SET cam_id = excluded.cam_id",
+                "INSERT INTO cam_alias (copy_id, cam_id, last_seen) VALUES (?, ?, ?) "
+                "ON CONFLICT (copy_id) DO UPDATE SET cam_id = excluded.cam_id, "
+                "last_seen = excluded.last_seen",
                 changed,
             )
 
@@ -763,7 +788,9 @@ class Scheduler:
         # the same way on every merge.
         kept_all = [c for s in self._sources for c in self.history[s.name].kept_set]
         merged = dedupe(kept_all)
-        ids, self._aliases = assign_ids(kept_all, merged, self._aliases)
+        known = {copy: cam for copy, (cam, _) in self._aliases.items()}
+        ids, present = assign_ids(kept_all, merged, known)
+        self._keep_aliases(present)
         entries = [_to_entry(c, i) for c, i in zip(merged, ids, strict=True)]
         if self._exclude:
             # exclude_categories is casefolded (config._csv_set) for case-insensitive
