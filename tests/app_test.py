@@ -326,6 +326,7 @@ def test_build_app_starts_without_youtube_when_client_init_fails(
         exclude_categories=frozenset(),
         proxy_youtube=False,
         max_parallel_sources=4,
+        youtube_bitrate_cap=True,
     )
     app = _app.build_app(cfg, tmp_path / "s.db")
     assert "youtube-api" not in app.scheduler.intervals
@@ -351,6 +352,7 @@ def _cfg(source_interval_hours: dict[str, float] | None = None) -> Config:
         exclude_categories=frozenset(),
         proxy_youtube=False,
         max_parallel_sources=4,
+        youtube_bitrate_cap=True,
         source_interval_hours=source_interval_hours or {},
     )
 

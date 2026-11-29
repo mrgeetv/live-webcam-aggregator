@@ -69,12 +69,12 @@ def trim_url(url: str, *, keep_ids: bool = True) -> str:
 
 
 def _googlevideo_path(path: str) -> str:
-    """Cut a googlevideo path to its route and video id.
+    """Cut a googlevideo path to its route, video id and format.
 
     After the route the path is key/value pairs carrying the playback credentials
-    (`ip/<our egress IP>`, `sig/…`), so of those only `id/<video>.<n>` is kept, whatever
-    their order. A route other than a manifest's or `videoplayback` keeps nothing but
-    the id.
+    (`ip/<our egress IP>`, `sig/…`), so of those only `id/<video>.<n>` and the format,
+    `itag/<n>`, are kept, whatever their order. A route other than a manifest's or
+    `videoplayback` keeps nothing but those.
     """
     segs = path.split("/")
     if segs[1:3] == ["api", "manifest"]:
@@ -83,9 +83,10 @@ def _googlevideo_path(path: str) -> str:
         kept = segs[:2]
     else:
         kept = [""]
-    if "id" in segs[len(kept) :]:
-        i = segs.index("id", len(kept))
-        kept += segs[i : i + 2]
+    for key in ("id", "itag"):
+        if key in segs[len(kept) :]:
+            i = segs.index(key, len(kept))
+            kept += segs[i : i + 2]
     return "/".join(kept) or "/"
 
 

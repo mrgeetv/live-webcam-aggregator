@@ -1600,7 +1600,7 @@ def test_loggable_drops_userinfo() -> None:
 
 
 def test_loggable_cuts_googlevideo_credentials_out_of_the_path() -> None:
-    """A googlevideo URL is logged as its route and video id only.
+    """A googlevideo URL is logged as its route, video id and format only.
 
     Googlevideo signs its manifest URLs in the PATH, with our egress IP beside the
     signature.
@@ -1612,7 +1612,8 @@ def test_loggable_cuts_googlevideo_credentials_out_of_the_path() -> None:
         "/file/index.m3u8"
     )
     assert loggable(url) == (
-        "https://manifest.googlevideo.com/api/manifest/hls_playlist/id/abcdefghijk.2"
+        "https://manifest.googlevideo.com/api/manifest/hls_playlist"
+        "/id/abcdefghijk.2/itag/96"
     )
 
 

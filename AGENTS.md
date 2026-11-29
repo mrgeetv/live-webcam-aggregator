@@ -298,7 +298,8 @@ The app is two phases, decoupled by the live catalogue (`app.LiveCatalogue`):
   which keeps the query string at DEBUG only. At INFO it trims through
   `logging_redaction.trim_url`: the params that name a cam stay, on the site they
   name it on (`_ID_PARAMS` — YouTube's `v=`, feratel's `cam=`), and googlevideo's
-  path, which carries our egress IP and the signature, is cut to route and video id.
+  path, which carries our egress IP and the signature, is cut to route, video id and
+  format (`itag/<n>`).
   The `resolve-failed:<detail>` strings have every URL they quote trimmed the same
   way, query and all (`trim_urls(..., keep_ids=False)`), before they reach the INFO
   aggregate, since an extractor error often quotes its target URL, token and all —
@@ -473,7 +474,17 @@ The app is two phases, decoupled by the live catalogue (`app.LiveCatalogue`):
   serve-time resolve is separate and fresh (tokens expire). Don't merge them.
 - yt-dlp is forced to an **HLS** format (`-f b[protocol*=m3u8]`) — some live streams
   default to DASH (`.mpd`) which the HLS proxy can't serve; `serve_stream` rejects
-  any non-`#EXTM3U` body (so DASH-only cams are dropped, not served broken).
+  any non-`#EXTM3U` body (so DASH-only cams are dropped, not served broken). The
+  player gets that ONE format with no ladder to step down, so `YOUTUBE_BITRATE_CAP`
+  (on by default) first tries the best HLS at or under ~4.7 Mbps (`[tbr<=?4700]`). It is a
+  bitrate cap, not an fps one: YouTube declares two ladders, and the lighter one's
+  1080p30 (~4.6 Mbps) passes while a 1080p60 (~5.5 Mbps and up, which stuttered on a
+  slower line) and the heavier ladder's 1080p30 (~5.4 Mbps) step down a level. A cam
+  with nothing under the cap takes its best as before, and the cap covers every cam
+  this extractor serves (twitch, dailymotion too). Each serve-time YouTube resolve
+  logs `resolved <id> -> <trimmed url>` at INFO, whose `itag/<n>` says which format a
+  player got; other resolves log it at DEBUG, since skyline's and others' short TTLs
+  re-resolve every minute while a cam is watched.
 - yt-dlp is also pinned to **muxed-capable player clients** (`--extractor-args
   youtube:player_client=mweb,web_embedded`). We hand the player ONE url, so the
   resolve needs YouTube's muxed live ladder (itags 91-96); a client serving

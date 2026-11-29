@@ -2,17 +2,21 @@
 
 from __future__ import annotations
 
+import logging
 import threading
 from collections import OrderedDict
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, TypeIs
 
-from webcam_aggregator.logging_redaction import describe_error
+from webcam_aggregator.hosts import on_host
+from webcam_aggregator.logging_redaction import describe_error, trim_url
 
 if TYPE_CHECKING:
     from collections.abc import Callable
 
     from webcam_aggregator.extractors.base import Resolved
+
+log = logging.getLogger("webcam-aggregator.cache")
 
 TTL_FACTOR = 0.8
 NEGATIVE_TTL = 60.0
@@ -169,6 +173,15 @@ class ResolveCache:
                 if usable(e, now):
                     return Lookup(e.resolved, e.error)
             resolved, ttl, error = self._resolve_with_ttl(entry_id, target_url)
+            if resolved is not None:
+                # What a player is handed: a YouTube URL's itag names its format.
+                # Other extractors re-resolve every minute or so while watched.
+                level = (
+                    logging.INFO
+                    if on_host(resolved.url, "googlevideo.com")
+                    else logging.DEBUG
+                )
+                log.log(level, "resolved %s -> %s", entry_id, trim_url(resolved.url))
             with self._guard:
                 if (
                     resolved is None

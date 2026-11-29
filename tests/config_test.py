@@ -232,3 +232,9 @@ def test_blank_bool_takes_the_default_not_false() -> None:
     """
     assert _bool_env({"X": ""}, "X", default=True) is True
     assert _bool_env({"X": "  "}, "X", default=True) is True
+
+
+def test_youtube_bitrate_cap_is_on_unless_switched_off() -> None:
+    assert config.load({"YOUTUBE_API_KEY": "k"}).youtube_bitrate_cap
+    off = {"YOUTUBE_API_KEY": "k", "YOUTUBE_BITRATE_CAP": "false"}
+    assert not config.load(off).youtube_bitrate_cap
