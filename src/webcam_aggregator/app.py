@@ -437,6 +437,7 @@ class _Handler(BaseHTTPRequestHandler):
             entry_id,
             u_list[0],
             qs.get("sig", [""])[0],  # a missing sig fails verify, logged
+            cache=self.deps.cache,
             fetch=self.deps.manifest_fetch,
             base_url=self.deps.base_url,
         )
@@ -471,6 +472,7 @@ class _Handler(BaseHTTPRequestHandler):
             fetch=self.deps.manifest_fetch,
             base_url=self.deps.base_url,
             proxy_youtube=self.deps.proxy_youtube,
+            range_header=self.headers.get("Range"),
         )
         if status == HTTPStatus.FOUND:
             self.send_response(HTTPStatus.FOUND)

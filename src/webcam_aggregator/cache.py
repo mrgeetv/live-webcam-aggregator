@@ -32,11 +32,12 @@ RETRY_WINDOW = 120.0
 # which is not a retry. Requests inside the gap don't restart it, so a player
 # retrying faster than this still counts once the gap has passed.
 RETRY_MIN_GAP = 5.0
-# A retry doesn't re-resolve an entry refreshed more recently than this, so a
-# player's retry burst costs one resolve rather than one per attempt. Each further
-# retry-triggered resolve in one run of retries doubles it, up to RETRY_MAX_AGE:
-# retries that keep coming mean fresh URLs fail too (a leashed client, yt-dlp
-# blocked), and re-resolving at the first rate would hammer YouTube for nothing.
+# A failure (seen by the server, marked mid-play, or a player retrying) doesn't
+# re-resolve an entry refreshed more recently than this, so a burst of them costs one
+# resolve and a dead upstream one a window. Each re-resolve in a run of failures, one
+# no further than RETRY_WINDOW from the last, doubles it up to RETRY_MAX_AGE: failures
+# that keep coming mean fresh URLs fail too (a leashed client, yt-dlp blocked, a dead
+# variant), and re-resolving at the first rate would hammer the upstream for nothing.
 RETRY_MIN_AGE = 30.0
 RETRY_MAX_AGE = 600.0
 
@@ -64,10 +65,14 @@ class _Entry:
     expires_at: float
     # last time this resolve was handed out as a redirect (see record_redirect)
     redirected_at: float | None = None
-    # retry-triggered resolves in the current run of retries (see RETRY_MIN_AGE)
+    # last failure signal of any kind, and the resolves claimed in the current run
+    # of them (see RETRY_MIN_AGE)
+    failed_at: float | None = None
     retry_streak: int = 0
     # a negative entry's failure, safe to log at INFO (describe_error)
     error: str | None = None
+    # a playlist behind this resolve failed mid-play (see mark_failed)
+    failed: bool = False
 
 
 class ResolveCache:
@@ -115,14 +120,55 @@ class ResolveCache:
             gap = None if prev is None else now - prev
             if gap is None or gap >= RETRY_MIN_GAP:
                 e.redirected_at = now
-            if gap is None or gap > RETRY_WINDOW:
-                e.retry_streak = 0  # a new play, not a retry: the run is over
+            if gap is None or gap > RETRY_WINDOW or gap < RETRY_MIN_GAP:
                 return False
-            min_age = min(RETRY_MIN_AGE * 2**e.retry_streak, RETRY_MAX_AGE)
-            if gap < RETRY_MIN_GAP or now - e.refreshed_at < min_age:
+            return self._claim(e, now)
+
+    def claim_reresolve(self, entry_id: str) -> bool:
+        """Claim a fresh resolve for a cached resolve the server saw fail.
+
+        Not one refreshed within RETRY_MIN_AGE: that URL is fresh, so the upstream
+        failed, and resolving again would only hammer it. A claim stamps the entry,
+        so failures seen together claim one resolve between them.
+        """
+        now = self._clock()
+        with self._guard:
+            e = self._data.get(entry_id)
+            return e is not None and self._claim(e, now)
+
+    def mark_failed(self, entry_id: str) -> None:
+        """Note that a playlist behind `entry_id`'s cached resolve failed mid-play."""
+        with self._guard:
+            e = self._data.get(entry_id)
+            if e is not None:
+                e.failed = True
+
+    def take_failure(self, entry_id: str) -> bool:
+        """Claim a fresh resolve for a failure marked since the last resolve.
+
+        The mark stays until a claim succeeds, so a failure inside RETRY_MIN_AGE
+        still counts once that has passed.
+        """
+        now = self._clock()
+        with self._guard:
+            e = self._data.get(entry_id)
+            if e is None or not e.failed or not self._claim(e, now):
                 return False
-            e.retry_streak += 1
+            e.failed = False
             return True
+
+    @staticmethod
+    def _claim(e: _Entry, now: float) -> bool:
+        # every trigger: a failure seen, a failure marked, a player retrying
+        if e.failed_at is None or now - e.failed_at > RETRY_WINDOW:
+            e.retry_streak = 0  # quiet for a window: a new run of failures
+        e.failed_at = now
+        min_age = min(RETRY_MIN_AGE * 2**e.retry_streak, RETRY_MAX_AGE)
+        if e.resolved is None or now - e.refreshed_at < min_age:
+            return False
+        e.refreshed_at = now
+        e.retry_streak += 1
+        return True
 
     def _resolve_with_ttl(
         self, entry_id: str, target_url: str
@@ -197,6 +243,7 @@ class ResolveCache:
                 if e is not None:
                     # retry detection spans re-resolves
                     entry.redirected_at = e.redirected_at
+                    entry.failed_at = e.failed_at
                     entry.retry_streak = e.retry_streak
                 self._data[entry_id] = entry
                 self._data.move_to_end(entry_id)

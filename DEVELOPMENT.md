@@ -436,6 +436,22 @@ re-resolve every minute while watched). The `itag/<n>` names the format: 95 is
 resolved 352558519e936196 -> https://manifest.googlevideo.com/api/manifest/hls_playlist/id/oT7SngrdgGE.1/itag/300
 ```
 
+A cached resolve that goes bad is resolved afresh, on any cam, and says so at
+`INFO`. A proxied cam's manifest failing at `/stream` is retried once on a fresh
+resolve before the player is refused; a child playlist failing mid-play gets the
+player's next open a fresh one; and a redirected cam (YouTube, an mp4, a passthrough
+host), whose upstream the server never sees, gets one when its player comes back
+within two minutes, unless it asked to carry on part way into a file. A cam resolved
+in the last 30 seconds is not resolved again, so a dead upstream costs one resolve a
+window, not one per player retry, and a cam that keeps failing waits twice as long
+for each further one, up to 10 minutes, until it has been quiet for two:
+
+```text
+manifest failed, re-resolving: 1f0c2a9b3d4e5f60
+child playlist failed, re-resolving: 1f0c2a9b3d4e5f60
+player retry, re-resolving: 352558519e936196
+```
+
 A player request the server refuses, or answers with an upstream error, logs one
 `WARNING` naming the stream id, the cam's target or the upstream URL (trimmed as in
 *Secrets in logs*), and why:
