@@ -293,7 +293,15 @@ The second is a site that never answered: every fetch timed out or was refused a
 the connection, which from one host looks the same whether the site dropped our IP or
 is down; fetch it from another network to tell. The last two are what a pure failure
 counter can't see: a Cloudflare/consent interstitial is an HTTP 200, so "0 failed"
-would be true and completely misleading. They also cover a site redesign. Fetch outcomes are counted **per source** (each source
+would be true and completely misleading. They also cover a site redesign. cxtvlive,
+whose index has come back empty during refreshes for no known reason, also says what
+each index answer held when it listed no cams:
+
+```text
+cxtvlive: sitemap answered but listed no cams: 4922 bytes, starting '<!DOCTYPE html>...'
+```
+
+Fetch outcomes are counted **per source** (each source
 has its own `Fetcher`), because a fully blocked source makes very few requests — skyline
 manages a dozen — so a global "top failing hosts" view would rank it below healthy sources'
 routine dead-cam probes. Outcome labels: `ok`, `http-<status>`, `timeout`, `conn-error`,

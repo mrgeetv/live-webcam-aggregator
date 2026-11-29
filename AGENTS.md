@@ -724,6 +724,9 @@ The app is two phases, decoupled by the live catalogue (`app.LiveCatalogue`):
   wildlife-trusts. The `HostPacer` (429/503 and failed connects only) does not back
   off on the 403, so a gated build just burns every fetch fast — a sudden `Nx http-403
   www.cxtvlive.com` on the source line is this gate, not a code fault.
+  The index endpoints have also answered 200 during refreshes and parsed to no cams,
+  while the same call by hand lists ~800; an index answer that lists nothing logs a
+  WARNING with its size and first bytes, so the next one says what it was.
 - resortcams.com (~100 US-Southeast cams): WP sitemap → pages with an **open** Wowza HLS
   (`stream.resortcams.com`) in static HTML; fully tokenless chain, plain `DirectHls`, no
   host-list entries. Pages with no static player yield nothing and drop.
