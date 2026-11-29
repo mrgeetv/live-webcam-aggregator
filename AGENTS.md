@@ -108,25 +108,30 @@ The app is two phases, decoupled by the live catalogue (`app.LiveCatalogue`):
    `id/<vid>.N`, so not a reconnect) plays. How the server finds out depends on the path:
    - **Proxied** (most non-YouTube cams): it fetches the manifest itself, so when
      `/stream`'s manifest fetch fails or is unplayable it resolves afresh once and
-     tries again before refusing the player (`manifest failed, re-resolving` at INFO).
-     A child playlist that fails through `/m` marks the cached resolve
-     (`ResolveCache.mark_failed`), so the player's next `/stream` gets a fresh one.
+     tries again before refusing the player (`manifest failed, re-resolving` at INFO),
+     unless the fresh resolve hands back the same URL. A child playlist that fails
+     through `/m` marks the cached resolve (`ResolveCache.mark_failed`), so the
+     player's next `/stream` gets a fresh one (`child playlist failed, re-resolving`).
    - **Redirected** (an mp4, a `_DIRECT_PLAYBACK_HOSTS` session, YouTube by default):
      the player fetches the upstream itself and the server never sees it fail. So
      `ResolveCache.record_redirect` reads a player back for the same `/stream/<id>`
      between `RETRY_MIN_GAP` and `RETRY_WINDOW` after the last redirect as a retry,
      and serves it a fresh resolve (`player retry, re-resolving` at INFO). The gap
      floor skips the start-up double-open players such as TiviMate and IPTV Player
-     do; requests inside it don't restart it, so a fast retry loop still counts.
-     Retries that keep coming double the age floor per resolve, up to
-     `RETRY_MAX_AGE`, until the cam goes quiet for a window: then fresh URLs are
-     failing too (a leash, yt-dlp blocked), and re-resolving at the floor rate
-     would only hammer the upstream. A feratel clip ending inside the window reads
-     as a retry too, which is harmless: the fresh resolve is the next clip.
+     do; requests inside it don't restart it, so a fast retry loop still counts. A
+     request whose `Range` starts part way into the file is a player carrying on an
+     mp4, never a retry: a fresh resolve could hand it a different clip at that
+     offset. A feratel clip ending inside the window does read as a retry, which is
+     harmless: the fresh resolve is the next clip.
 
    Either way an entry refreshed within `RETRY_MIN_AGE` stands, so a dead upstream
-   (not a dead URL) costs one resolve a window, and anyone arriving during the fresh
-   resolve waits for it. A failed fresh resolve keeps the old URL, since the "retry"
+   (not a dead URL) costs one resolve a window. Each failure claims its re-resolve
+   (`ResolveCache.claim_reresolve`, `take_failure`, `record_redirect`), so failures
+   seen together claim one between them, and anyone arriving during the fresh
+   resolve waits for it. Failures that keep coming, of any kind, double the age
+   floor per resolve, up to `RETRY_MAX_AGE`, until the cam goes quiet for a
+   window: then fresh URLs are failing too (a leash, yt-dlp blocked, a dead
+   variant), and re-resolving at the floor rate would only hammer the upstream. A failed fresh resolve keeps the old URL, since the "retry"
    may be a second viewer of a working cam. The cost of a false retry (a second
    viewer, zapping back) is a resolve's wait on channel open for everyone opening
    that cam meanwhile. What stays unseen: a proxied cam whose segments alone fail,
@@ -332,8 +337,9 @@ The app is two phases, decoupled by the live catalogue (`app.LiveCatalogue`):
   same way. These lines fire per player request, and a failing cam repeats itself
   every few seconds per viewer, so `serving.RepeatLimiter` admits each (line, stream,
   reason) once a minute and the next one to log counts the repeats since. The id in
-  `/m` and `/s` comes from the request path unchecked (the signature covers only the
-  upstream URL), so a line echoes it only in the shape we issue, and the lines a
+  `/m` and `/s` comes from the request path, checked only by the signature (which
+  covers the id and the upstream URL together, so one cam's URL can't act on
+  another), so a line echoes it only in the shape we issue, and the lines a
   client can trigger without a valid URL (bad signature, unknown id) share one key
   across all ids: made-up ids can't flood the log or grow the limiter. All of this
   detail is LOG-ONLY: `/health` stays a compact WHAT summary (per-source
@@ -911,7 +917,8 @@ Rules that must survive refactors:
 **Security model:** every outbound fetch is validated by `fetch._validate_ip`
 (rejects non-http(s) and private/loopback/link-local/reserved IPs, and says which),
 an 8 MB cap, and **per-hop redirect re-validation** in the `requests` `Fetcher`; proxied `/m` and `/s`
-URLs are HMAC-signed (`signing.py`) so only server-emitted URLs are fetched.
+URLs are HMAC-signed with their stream id (`signing.py`) so only server-emitted URLs are fetched,
+each under the cam it was issued for.
 Titles and categories are scraped text, so `render_playlist` neutralises line breaks and
 `"` before writing `#EXTINF` — a newline in a title would otherwise inject a playlist line.
 **DNS-rebinding TOCTOU is now closed in-app** (no firewall needed): the `Fetcher`

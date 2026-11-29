@@ -308,7 +308,7 @@ def rewrite_manifest(
             route = "s"
         else:
             return absolute
-        signed = f"u={quote(absolute, safe='')}&sig={sign(absolute)}"
+        signed = f"u={quote(absolute, safe='')}&sig={sign(entry_id, absolute)}"
         return f"{base_url}/stream/{entry_id}/{route}?{signed}"
 
     def rewrite_attribute(m: re.Match[str]) -> str:
@@ -496,11 +496,12 @@ def serve_stream(
     fetch: Callable[[str], tuple[str | None, str]],
     base_url: str,
     proxy_youtube: bool = False,
+    range_header: str | None = None,
 ) -> Response:
     """Answer a player's `/stream/<id>`.
 
     `fetch` returns a body (None on failure) and its outcome label, as
-    `Fetcher.get_with_outcome` does.
+    `Fetcher.get_with_outcome` does. `range_header` is the request's `Range`.
     """
     sid = _shown(entry_id)
     entry = catalogue.get(entry_id)
@@ -509,12 +510,16 @@ def serve_stream(
         _log(logging.INFO, "", "", "unknown stream: %s", sid)
         return (404, "text/plain", b"unknown stream")
     target = entry.target_url
-    # A playlist behind the cached resolve failed mid-play (serve_child_manifest).
-    lookup = cache.get(entry_id, target, fresh=cache.take_failure(entry_id))
+    lookup = cache.get(entry_id, target)
+    if cache.take_failure(entry_id):
+        # a playlist behind the cached resolve failed mid-play (serve_child_manifest)
+        log.info("child playlist failed, re-resolving: %s", entry_id)
+        lookup = _reresolve(cache, entry_id, target)
     resolved = lookup.resolved
     if (
         resolved is not None
         and _redirected(resolved, proxy_youtube=proxy_youtube)
+        and not _resumes_part_way(range_header)
         and cache.record_redirect(entry_id)
     ):
         # A redirected player fetches the upstream itself, so its coming back is the
@@ -537,24 +542,38 @@ def serve_stream(
     response, proxied = _answer(
         entry_id, resolved, fetch=fetch, base_url=base_url, proxy_youtube=proxy_youtube
     )
-    if (
-        proxied
-        and response[0] == HTTPStatus.BAD_GATEWAY
-        and cache.reresolve_due(entry_id)
-    ):
-        # The cached URL failed where we could see it: a lapsed token or a moved
-        # host answers a fresh resolve, so try one before refusing the player.
-        log.info("manifest failed, re-resolving: %s", entry_id)
-        lookup = _reresolve(cache, entry_id, target)
-        if lookup.resolved is not None and lookup.error is None:
+    if proxied and response[0] == HTTPStatus.BAD_GATEWAY:
+        if cache.claim_reresolve(entry_id):
+            # The cached URL failed where we could see it: a lapsed token or a moved
+            # host answers a fresh resolve, so try one before refusing the player.
+            log.info("manifest failed, re-resolving: %s", entry_id)
+            fresh = _reresolve(cache, entry_id, target).resolved
+        else:
+            fresh = cache.get(entry_id, target).resolved  # waits for one in flight
+        if fresh is not None and fresh.url != resolved.url:
             response, _ = _answer(
                 entry_id,
-                lookup.resolved,
+                fresh,
                 fetch=fetch,
                 base_url=base_url,
                 proxy_youtube=proxy_youtube,
             )
     return response
+
+
+def _resumes_part_way(range_header: str | None) -> bool:
+    # A player re-opens /stream/<id> to carry on a file it was playing: that's no
+    # retry, and a fresh resolve could hand it another file at the same offset.
+    if range_header is None:
+        return False
+    unit, _, spec = range_header.partition("=")
+    start = spec.partition("-")[0].strip()
+    return (
+        unit.strip().lower() == "bytes"
+        and start.isascii()
+        and start.isdigit()
+        and int(start) > 0
+    )
 
 
 def _redirected(resolved: Resolved, *, proxy_youtube: bool) -> bool:
@@ -635,7 +654,7 @@ def serve_child_manifest(
     `/stream/<id>` gets a fresh one.
     """
     sid = _shown(entry_id)
-    if not verify(upstream_url, sig):
+    if not verify(entry_id, upstream_url, sig):
         # the signing key is per-process: after a restart, a player still holding
         # the old URLs lands here until it reloads /stream/<id>
         _log(logging.WARNING, "", "", "bad signature on a child manifest: %s", sid)
@@ -716,7 +735,7 @@ def serve_segment(
     label, as `Fetcher.get_segment` does.
     """
     sid = _shown(entry_id)
-    if not verify(upstream_url, sig):
+    if not verify(entry_id, upstream_url, sig):
         # see child manifest
         _log(logging.WARNING, "", "", "bad signature on a segment: %s", sid)
         return (403, "text/plain", None, b"bad signature")

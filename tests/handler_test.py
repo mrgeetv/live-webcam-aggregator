@@ -209,7 +209,7 @@ def test_child_manifest_valid_sig_returns_200() -> None:
         conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
         child_url = "https://cdn.example/cam/chunk.m3u8"
         encoded_url = urllib.parse.quote(child_url, safe="")
-        sig = sign(child_url)
+        sig = sign(entry_id, child_url)
         conn.request("GET", f"/stream/{entry_id}/m?u={encoded_url}&sig={sig}")
         resp = conn.getresponse()
         assert resp.status == 200, f"expected 200, got {resp.status}"
@@ -242,7 +242,7 @@ def test_segment_valid_sig_returns_segment() -> None:
         conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
         seg_url = "https://cdn.example/cam/seg.ts"
         encoded_url = urllib.parse.quote(seg_url, safe="")
-        sig = sign(seg_url)
+        sig = sign(entry_id, seg_url)
         conn.request("GET", f"/stream/{entry_id}/s?u={encoded_url}&sig={sig}")
         resp = conn.getresponse()
         assert resp.status == 200, f"expected 200, got {resp.status}"
@@ -429,3 +429,26 @@ def test_health_suppression_cannot_be_triggered_by_a_crafted_path(
     finally:
         server.shutdown()
     assert "/playlist.m3u8" in caplog.text
+
+
+def test_stream_reads_a_mid_file_range_as_a_player_carrying_on() -> None:
+    catalogue, entry_id = _make_catalogue()
+    clock = _Clock()
+    minted = iter(range(1, 10))
+
+    def resolve(_entry_id: str, _target_url: str) -> Resolved:
+        url = f"https://cdn.example/clip{next(minted)}.mp4"
+        return Resolved(url=url, stream_type="mp4", ttl_seconds=3600)
+
+    server, port = _start_server(catalogue, ResolveCache(resolve, clock=clock))
+    try:
+        locations: list[str | None] = []
+        for headers in ({}, {"Range": "bytes=1048576-"}):
+            conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+            conn.request("GET", f"/stream/{entry_id}", headers=headers)
+            locations.append(conn.getresponse().getheader("Location"))
+            conn.close()
+            clock.now += 40.0  # inside the retry window
+        assert locations == ["https://cdn.example/clip1.mp4"] * 2
+    finally:
+        server.shutdown()

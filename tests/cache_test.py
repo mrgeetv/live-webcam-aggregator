@@ -335,3 +335,43 @@ def test_a_fresh_resolve_off_youtube_logs_nothing_at_info(
     with caplog.at_level(logging.INFO, logger="webcam-aggregator.cache"):
         cache.get("e1", "https://www.skylinewebcams.com/en/webcam/x.html")
     assert not [r for r in caplog.records if r.levelno >= logging.INFO]
+
+
+def test_failures_seen_together_claim_one_re_resolve() -> None:
+    clock = _Clock()
+    cache = ResolveCache(lambda _e, _t: _resolved(), clock=clock)
+    cache.get("cam1", "http://t")
+    clock.t = 31.0
+
+    claims = [cache.claim_reresolve("cam1") for _ in range(6)]
+
+    assert claims == [True, False, False, False, False, False]
+
+
+def test_failures_that_keep_coming_double_the_wait_for_a_re_resolve() -> None:
+    clock = _Clock()
+    cache = ResolveCache(lambda _e, _t: _resolved(ttl=10_000), clock=clock)
+    cache.get("cam1", "http://t")
+    claims: list[tuple[float, bool]] = []
+    for t in range(10, 241, 10):  # a stuck player, failing every 10s
+        clock.t = float(t)
+        claimed = cache.claim_reresolve("cam1")
+        if claimed:
+            cache.get("cam1", "http://t", fresh=True)
+        claims.append((clock.t, claimed))
+
+    assert [t for t, claimed in claims if claimed] == [30.0, 90.0, 210.0]
+
+
+def test_a_cam_quiet_for_a_while_is_re_resolved_at_the_first_rate_again() -> None:
+    clock = _Clock()
+    cache = ResolveCache(lambda _e, _t: _resolved(ttl=10_000), clock=clock)
+    cache.get("cam1", "http://t")
+    for t in (30.0, 90.0):
+        clock.t = t
+        assert cache.claim_reresolve("cam1")
+        cache.get("cam1", "http://t", fresh=True)
+
+    clock.t = 90.0 + 121.0  # no failure for longer than RETRY_WINDOW
+
+    assert cache.claim_reresolve("cam1")

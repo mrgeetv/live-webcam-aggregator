@@ -441,11 +441,14 @@ A cached resolve that goes bad is resolved afresh, on any cam, and says so at
 resolve before the player is refused; a child playlist failing mid-play gets the
 player's next open a fresh one; and a redirected cam (YouTube, an mp4, a passthrough
 host), whose upstream the server never sees, gets one when its player comes back
-within two minutes. A cam resolved in the last 30 seconds is not resolved again, so a
-dead upstream costs one resolve a window, not one per player retry:
+within two minutes, unless it asked to carry on part way into a file. A cam resolved
+in the last 30 seconds is not resolved again, so a dead upstream costs one resolve a
+window, not one per player retry, and a cam that keeps failing waits twice as long
+for each further one, up to 10 minutes, until it has been quiet for two:
 
 ```text
 manifest failed, re-resolving: 1f0c2a9b3d4e5f60
+child playlist failed, re-resolving: 1f0c2a9b3d4e5f60
 player retry, re-resolving: 352558519e936196
 ```
 
