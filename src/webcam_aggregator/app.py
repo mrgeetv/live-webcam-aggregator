@@ -437,6 +437,7 @@ class _Handler(BaseHTTPRequestHandler):
             entry_id,
             u_list[0],
             qs.get("sig", [""])[0],  # a missing sig fails verify, logged
+            cache=self.deps.cache,
             fetch=self.deps.manifest_fetch,
             base_url=self.deps.base_url,
         )

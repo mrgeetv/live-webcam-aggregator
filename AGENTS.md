@@ -102,24 +102,36 @@ The app is two phases, decoupled by the live catalogue (`app.LiveCatalogue`):
    ~10h windows (~6000 segments) whatever YouTube does. It carries the `#EXT-X-KEY` /
    `#EXT-X-MAP` in force at the cut onto the first kept segment, since either tag
    governs every segment after it.
-   A redirected cam's cached resolve can also go dud well before its token expires:
-   its segments 403 while a fresh resolve of the same broadcast (same `id/<vid>.N`,
-   so not a reconnect) plays, and the server never sees it, because the player
-   fetches googlevideo itself. So `ResolveCache.record_redirect` reads a player back
-   for the same `/stream/<id>` between `RETRY_MIN_GAP` and `RETRY_WINDOW` after the
-   last redirect as a retry, and serves it a fresh resolve (logged at INFO). The gap
-   floor skips the start-up double-open players such as TiviMate and IPTV Player do;
-   requests inside it don't restart it, so a fast retry loop still counts. An entry
-   refreshed within `RETRY_MIN_AGE` stands, and anyone arriving during the fresh
-   resolve waits for it, so a retry burst costs one yt-dlp call. Retries that keep
-   coming double that age floor per resolve, up to `RETRY_MAX_AGE`, until the cam
-   goes quiet for a window: then fresh URLs are failing too (a leash, yt-dlp
-   blocked), and re-resolving at the floor rate would only hammer YouTube. A failed fresh
-   resolve keeps the old URL, since the "retry" may be a second viewer of a working
-   cam. The cost of a false retry (a second viewer, zapping back) is a yt-dlp wait
-   on channel open for everyone opening that cam meanwhile. Redirect path only:
-   proxied, the player polls `/stream/<id>` as its live playlist, so with
-   `PROXY_YOUTUBE=true` a dud cached resolve still holds until its TTL.
+   **A cached resolve gone bad is resolved afresh, on every kind of cam.** A token
+   lapses, a host moves, or (YouTube) a cached URL goes dud well before its token
+   expires: its segments 403 while a fresh resolve of the same broadcast (same
+   `id/<vid>.N`, so not a reconnect) plays. How the server finds out depends on the path:
+   - **Proxied** (most non-YouTube cams): it fetches the manifest itself, so when
+     `/stream`'s manifest fetch fails or is unplayable it resolves afresh once and
+     tries again before refusing the player (`manifest failed, re-resolving` at INFO).
+     A child playlist that fails through `/m` marks the cached resolve
+     (`ResolveCache.mark_failed`), so the player's next `/stream` gets a fresh one.
+   - **Redirected** (an mp4, a `_DIRECT_PLAYBACK_HOSTS` session, YouTube by default):
+     the player fetches the upstream itself and the server never sees it fail. So
+     `ResolveCache.record_redirect` reads a player back for the same `/stream/<id>`
+     between `RETRY_MIN_GAP` and `RETRY_WINDOW` after the last redirect as a retry,
+     and serves it a fresh resolve (`player retry, re-resolving` at INFO). The gap
+     floor skips the start-up double-open players such as TiviMate and IPTV Player
+     do; requests inside it don't restart it, so a fast retry loop still counts.
+     Retries that keep coming double the age floor per resolve, up to
+     `RETRY_MAX_AGE`, until the cam goes quiet for a window: then fresh URLs are
+     failing too (a leash, yt-dlp blocked), and re-resolving at the floor rate
+     would only hammer the upstream. A feratel clip ending inside the window reads
+     as a retry too, which is harmless: the fresh resolve is the next clip.
+
+   Either way an entry refreshed within `RETRY_MIN_AGE` stands, so a dead upstream
+   (not a dead URL) costs one resolve a window, and anyone arriving during the fresh
+   resolve waits for it. A failed fresh resolve keeps the old URL, since the "retry"
+   may be a second viewer of a working cam. The cost of a false retry (a second
+   viewer, zapping back) is a resolve's wait on channel open for everyone opening
+   that cam meanwhile. What stays unseen: a proxied cam whose segments alone fail,
+   since segments go straight to the CDN by default, holds its cached resolve until
+   its TTL (with `PROXY_YOUTUBE=true`, a dud YouTube resolve is this case).
 
 **`build_app()` in `app.py` is the wiring seam**, with its parts in the helpers beside it
 (`_build_resolvers`, `_build_sources`). To extend:

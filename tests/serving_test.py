@@ -783,6 +783,7 @@ def test_serve_child_manifest_fetch_failure_returns_502(
             ENTRY_ID,
             url,
             sign(url),
+            cache=_make_cache(None),
             fetch=lambda _u: (None, "timeout"),
             base_url=BASE,
         )
@@ -805,6 +806,7 @@ def test_serve_child_manifest_refuses_an_unplayable_child(
             ENTRY_ID,
             url,
             sign(url),
+            cache=_make_cache(None),
             fetch=lambda _u: ("#EXT-X-ENDLIST\n", "ok"),
             base_url=BASE,
         )
@@ -820,6 +822,7 @@ def test_serve_child_manifest_returns_200_rewritten_body() -> None:
         ENTRY_ID,
         upstream_url,
         sign(upstream_url),
+        cache=_make_cache(None),
         fetch=lambda _u: (media_manifest, "ok"),
         base_url=BASE,
     )
@@ -843,6 +846,7 @@ def test_serve_child_manifest_valid_sig_returns_200() -> None:
         ENTRY_ID,
         url,
         sign(url),
+        cache=_make_cache(None),
         fetch=lambda _u: (media_manifest, "ok"),
         base_url=BASE,
     )
@@ -856,6 +860,7 @@ def test_serve_child_manifest_bad_sig_returns_403() -> None:
         ENTRY_ID,
         url,
         "0" * 32,  # wrong sig
+        cache=_make_cache(None),
         fetch=lambda _u: ("#EXTM3U\n", "ok"),
         base_url=BASE,
     )
@@ -869,6 +874,7 @@ def test_serve_child_manifest_empty_sig_returns_403() -> None:
         ENTRY_ID,
         url,
         "",  # missing/empty sig
+        cache=_make_cache(None),
         fetch=lambda _u: ("#EXTM3U\n", "ok"),
         base_url=BASE,
     )
@@ -1250,6 +1256,7 @@ def test_serve_child_manifest_rewrites_the_carried_map_and_key() -> None:
         ENTRY_ID,
         upstream_url,
         sign(upstream_url),
+        cache=_make_cache(None),
         fetch=lambda _u: (dvr, "ok"),
         base_url=BASE,
     )
@@ -1458,7 +1465,12 @@ def test_manifest_fetch_failure_logs_the_outcome(
     url = "https://cdn.x/cam/chunklist.m3u8"
     with caplog.at_level(logging.WARNING, logger=_SERVING):
         serve_child_manifest(
-            ENTRY_ID, url, sign(url), fetch=lambda _u: (None, "http-403"), base_url=BASE
+            ENTRY_ID,
+            url,
+            sign(url),
+            cache=_make_cache(None),
+            fetch=lambda _u: (None, "http-403"),
+            base_url=BASE,
         )
     assert [r.getMessage() for r in caplog.records] == [
         f"child manifest fetch failed (http-403): {ENTRY_ID} -> {url}"
@@ -1529,7 +1541,12 @@ def test_bad_signatures_are_logged(caplog: pytest.LogCaptureFixture) -> None:
     url = "https://cdn.x/cam/seg_1.ts"
     with caplog.at_level(logging.WARNING, logger=_SERVING):
         serve_child_manifest(
-            ENTRY_ID, url, "bogus", fetch=lambda _u: (None, "ok"), base_url=BASE
+            ENTRY_ID,
+            url,
+            "bogus",
+            cache=_make_cache(None),
+            fetch=lambda _u: (None, "ok"),
+            base_url=BASE,
         )
         serve_segment(ENTRY_ID, url, "", fetch_segment=lambda _u, _r: (None, "ok"))
     assert [r.getMessage() for r in caplog.records] == [
@@ -1692,3 +1709,93 @@ def test_serve_stream_does_not_log_the_token(
     assert status == 502
     assert "t68vrSECRETTOKEN" not in caplog.text
     assert "hd-auth.skylinewebcams.com" in caplog.text
+
+
+# ---------------------------------------------------------------------------
+# A cached URL gone bad, on every kind of cam
+# ---------------------------------------------------------------------------
+
+
+class _Minting:
+    """Each resolve mints a new URL, as a tokened CDN does: r1, r2, ..."""
+
+    calls: int
+    kind: str
+    ext: str
+
+    def __init__(self, kind: str = "hls", ext: str = "m3u8") -> None:
+        self.calls = 0
+        self.kind = kind
+        self.ext = ext
+
+    def __call__(self, _entry_id: str, _target_url: str) -> Resolved:
+        self.calls += 1
+        url = f"https://cdn.example/r{self.calls}/live.{self.ext}"
+        return Resolved(url=url, stream_type=self.kind, ttl_seconds=3600)
+
+
+def _alive(*urls: str) -> Callable[[str], tuple[str | None, str]]:
+    """Play only `urls`; any other URL answers a 403."""
+    return lambda u: (_MEDIA, "ok") if u in urls else (None, "http-403")
+
+
+def _open(cache: ResolveCache, fetch: Callable[[str], tuple[str | None, str]]) -> int:
+    status, _, _ = serve_stream(
+        ENTRY_ID,
+        catalogue={ENTRY_ID: _entry()},
+        cache=cache,
+        fetch=fetch,
+        base_url=BASE,
+    )
+    return status
+
+
+def test_a_proxied_cam_whose_cached_url_went_bad_is_resolved_afresh() -> None:
+    clock = _Clock()
+    resolver = _Minting()
+    cache = ResolveCache(resolver, clock=clock)
+    assert _open(cache, _alive("https://cdn.example/r1/live.m3u8")) == 200
+    clock.t = 600.0  # the cached token has lapsed; a new one plays
+    assert _open(cache, _alive("https://cdn.example/r2/live.m3u8")) == 200
+    assert resolver.calls == 2
+
+
+def test_a_proxied_cam_failing_again_is_not_re_resolved_within_30s() -> None:
+    clock = _Clock()
+    resolver = _Minting()
+    cache = ResolveCache(resolver, clock=clock)
+    _open(cache, _alive("https://cdn.example/r1/live.m3u8"))
+    clock.t = 600.0
+    assert _open(cache, _alive()) == 502  # the upstream is down: r2 fails too
+    clock.t = 610.0
+    assert _open(cache, _alive()) == 502
+    assert resolver.calls == 2  # no third resolve: the upstream, not the URL, failed
+
+
+def test_a_redirected_mp4_cam_retried_by_its_player_is_resolved_afresh() -> None:
+    clock = _Clock()
+    cache = ResolveCache(_Minting(kind="mp4", ext="mp4"), clock=clock)
+    first = _play(cache)
+    clock.t = 40.0
+    assert _play(cache) != first
+
+
+def test_a_failed_child_manifest_gets_the_next_open_a_fresh_resolve() -> None:
+    clock = _Clock()
+    resolver = _Minting()
+    cache = ResolveCache(resolver, clock=clock)
+    master = "https://cdn.example/r1/live.m3u8"
+    _open(cache, _alive(master))
+    clock.t = 600.0
+    child = "https://cdn.example/r1/chunklist.m3u8"
+    status, _, _ = serve_child_manifest(
+        ENTRY_ID,
+        child,
+        sign(child),
+        cache=cache,
+        fetch=_alive(master),  # the master still answers; its variant is gone
+        base_url=BASE,
+    )
+    assert status == 502
+    _open(cache, _alive(master, "https://cdn.example/r2/live.m3u8"))
+    assert resolver.calls == 2

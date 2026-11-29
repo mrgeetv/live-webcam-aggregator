@@ -17,7 +17,8 @@ from webcam_aggregator.signing import sign, verify
 if TYPE_CHECKING:
     from collections.abc import Callable, Mapping
 
-    from webcam_aggregator.cache import ResolveCache
+    from webcam_aggregator.cache import Lookup, ResolveCache
+    from webcam_aggregator.extractors.base import Resolved
     from webcam_aggregator.models import CatalogueEntry
 
 log = logging.getLogger("webcam-aggregator.serving")
@@ -508,28 +509,20 @@ def serve_stream(
         _log(logging.INFO, "", "", "unknown stream: %s", sid)
         return (404, "text/plain", b"unknown stream")
     target = entry.target_url
-    lookup = cache.get(entry_id, target)
+    # A playlist behind the cached resolve failed mid-play (serve_child_manifest).
+    lookup = cache.get(entry_id, target, fresh=cache.take_failure(entry_id))
     resolved = lookup.resolved
     if (
         resolved is not None
-        and _redirects_youtube(resolved.url, proxy_youtube=proxy_youtube)
+        and _redirected(resolved, proxy_youtube=proxy_youtube)
         and cache.record_redirect(entry_id)
     ):
-        # googlevideo can stop serving a cached URL's segments hours before its
-        # token expires, while a fresh resolve of the same broadcast plays.
+        # A redirected player fetches the upstream itself, so its coming back is the
+        # only sign the URL failed (googlevideo can stop serving a cached URL's
+        # segments hours before its token expires, while a fresh resolve plays).
         log.info("player retry, re-resolving: %s", entry_id)
-        lookup = cache.get(entry_id, target, fresh=True)
+        lookup = _reresolve(cache, entry_id, target)
         resolved = lookup.resolved
-        if resolved is not None and lookup.error is not None:
-            _log(
-                logging.WARNING,
-                sid,
-                lookup.error,
-                "re-resolve failed, keeping the cached URL: %s -> %s: %s",
-                sid,
-                loggable(target),
-                lookup.error,
-            )
     if resolved is None:
         _log(
             logging.WARNING,
@@ -541,6 +534,72 @@ def serve_stream(
             lookup.error,
         )
         return (502, "text/plain", b"resolve failed")
+    response, proxied = _answer(
+        entry_id, resolved, fetch=fetch, base_url=base_url, proxy_youtube=proxy_youtube
+    )
+    if (
+        proxied
+        and response[0] == HTTPStatus.BAD_GATEWAY
+        and cache.reresolve_due(entry_id)
+    ):
+        # The cached URL failed where we could see it: a lapsed token or a moved
+        # host answers a fresh resolve, so try one before refusing the player.
+        log.info("manifest failed, re-resolving: %s", entry_id)
+        lookup = _reresolve(cache, entry_id, target)
+        if lookup.resolved is not None and lookup.error is None:
+            response, _ = _answer(
+                entry_id,
+                lookup.resolved,
+                fetch=fetch,
+                base_url=base_url,
+                proxy_youtube=proxy_youtube,
+            )
+    return response
+
+
+def _redirected(resolved: Resolved, *, proxy_youtube: bool) -> bool:
+    # Three kinds of stream go to the player by redirect rather than through the
+    # proxy:
+    # - an mp4;
+    # - an IP-bound session, which the player must fetch whole itself;
+    # - YouTube by default: the googlevideo manifest directly gives lower latency and
+    #   less buffering on shallow live windows, but playback stops when the ~6h
+    #   googlevideo token expires (re-select to resume). PROXY_YOUTUBE=true proxies
+    #   instead: it survives expiry via re-resolve, with DVR trimmed to the live edge.
+    return (
+        resolved.stream_type == "mp4"
+        or _is_direct_playback(resolved.url)
+        or _redirects_youtube(resolved.url, proxy_youtube=proxy_youtube)
+    )
+
+
+def _reresolve(cache: ResolveCache, entry_id: str, target: str) -> Lookup:
+    """Resolve `entry_id` afresh; a failure keeps the cached URL, and says so."""
+    lookup = cache.get(entry_id, target, fresh=True)
+    if lookup.resolved is not None and lookup.error is not None:
+        sid = _shown(entry_id)
+        _log(
+            logging.WARNING,
+            sid,
+            lookup.error,
+            "re-resolve failed, keeping the cached URL: %s -> %s: %s",
+            sid,
+            loggable(target),
+            lookup.error,
+        )
+    return lookup
+
+
+def _answer(
+    entry_id: str,
+    resolved: Resolved,
+    *,
+    fetch: Callable[[str], tuple[str | None, str]],
+    base_url: str,
+    proxy_youtube: bool,
+) -> tuple[Response, bool]:
+    """Answer with `resolved`; also return whether it went through the proxy."""
+    sid = _shown(entry_id)
     if not _safe_redirect_target(resolved.url):
         # a scraped og:video / iframe src that isn't a clean http(s) URL — reject
         # rather than reflect it into a redirect (see _safe_redirect_target)
@@ -552,24 +611,13 @@ def serve_stream(
             sid,
             loggable(resolved.url),
         )
-        return (502, "text/plain", b"unsafe upstream URL")
-    # Three kinds of stream go to the player by redirect (the 2nd field is then the
-    # Location) rather than through the proxy:
-    # - an mp4;
-    # - an IP-bound session, which the player must fetch whole itself;
-    # - YouTube by default: the googlevideo manifest directly gives lower latency and
-    #   less buffering on shallow live windows, but playback stops when the ~6h
-    #   googlevideo token expires (re-select to resume). PROXY_YOUTUBE=true proxies
-    #   instead: it survives expiry via re-resolve, with DVR trimmed to the live edge.
-    if (
-        resolved.stream_type == "mp4"
-        or _is_direct_playback(resolved.url)
-        or _redirects_youtube(resolved.url, proxy_youtube=proxy_youtube)
-    ):
-        return (302, resolved.url, b"")
-    return _proxy_manifest(
+        return (502, "text/plain", b"unsafe upstream URL"), False
+    if _redirected(resolved, proxy_youtube=proxy_youtube):
+        return (302, resolved.url, b""), False  # the 2nd field is the Location
+    response = _proxy_manifest(
         entry_id, resolved.url, fetch=fetch, base_url=base_url, kind="manifest"
     )
+    return response, True
 
 
 def serve_child_manifest(
@@ -577,19 +625,27 @@ def serve_child_manifest(
     upstream_url: str,
     sig: str,
     *,
+    cache: ResolveCache,
     fetch: Callable[[str], tuple[str | None, str]],
     base_url: str,
 ) -> Response:
-    """Relay a signed child manifest, answering 403 for a bad signature."""
+    """Relay a signed child manifest, answering 403 for a bad signature.
+
+    A child that fails marks the cam's cached resolve, so the player's next
+    `/stream/<id>` gets a fresh one.
+    """
     sid = _shown(entry_id)
     if not verify(upstream_url, sig):
         # the signing key is per-process: after a restart, a player still holding
         # the old URLs lands here until it reloads /stream/<id>
         _log(logging.WARNING, "", "", "bad signature on a child manifest: %s", sid)
         return (403, "text/plain", b"bad signature")
-    return _proxy_manifest(
+    response = _proxy_manifest(
         entry_id, upstream_url, fetch=fetch, base_url=base_url, kind="child manifest"
     )
+    if response[0] == HTTPStatus.BAD_GATEWAY:
+        cache.mark_failed(entry_id)
+    return response
 
 
 def _proxy_manifest(

@@ -33,8 +33,9 @@ RETRY_WINDOW = 120.0
 # retrying faster than this still counts once the gap has passed.
 RETRY_MIN_GAP = 5.0
 # A retry doesn't re-resolve an entry refreshed more recently than this, so a
-# player's retry burst costs one resolve rather than one per attempt. Each further
-# retry-triggered resolve in one run of retries doubles it, up to RETRY_MAX_AGE:
+# player's retry burst costs one resolve rather than one per attempt; nor does a
+# failure the server saw itself, so a dead upstream costs one resolve a window.
+# Each further redirect retry in one run of retries doubles it, up to RETRY_MAX_AGE:
 # retries that keep coming mean fresh URLs fail too (a leashed client, yt-dlp
 # blocked), and re-resolving at the first rate would hammer YouTube for nothing.
 RETRY_MIN_AGE = 30.0
@@ -68,6 +69,8 @@ class _Entry:
     retry_streak: int = 0
     # a negative entry's failure, safe to log at INFO (describe_error)
     error: str | None = None
+    # a playlist behind this resolve failed mid-play (see mark_failed)
+    failed: bool = False
 
 
 class ResolveCache:
@@ -122,6 +125,43 @@ class ResolveCache:
             if gap < RETRY_MIN_GAP or now - e.refreshed_at < min_age:
                 return False
             e.retry_streak += 1
+            return True
+
+    def reresolve_due(self, entry_id: str) -> bool:
+        """Return whether a cached resolve the server saw fail may be resolved afresh.
+
+        Not one refreshed within RETRY_MIN_AGE: that URL is fresh, so the upstream
+        failed, and resolving again would only hammer it.
+        """
+        now = self._clock()
+        with self._guard:
+            e = self._data.get(entry_id)
+            return (
+                e is not None
+                and e.resolved is not None
+                and now - e.refreshed_at >= RETRY_MIN_AGE
+            )
+
+    def mark_failed(self, entry_id: str) -> None:
+        """Note that a playlist behind `entry_id`'s cached resolve failed mid-play."""
+        with self._guard:
+            e = self._data.get(entry_id)
+            if e is not None:
+                e.failed = True
+
+    def take_failure(self, entry_id: str) -> bool:
+        """Return whether a failure marked since the last resolve now calls for one.
+
+        The mark stays until it does, so a failure inside RETRY_MIN_AGE still counts
+        once that has passed.
+        """
+        if not self.reresolve_due(entry_id):
+            return False
+        with self._guard:
+            e = self._data.get(entry_id)
+            if e is None or not e.failed:
+                return False
+            e.failed = False
             return True
 
     def _resolve_with_ttl(
