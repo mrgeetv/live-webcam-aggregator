@@ -97,7 +97,7 @@ def _scheduler(
     sources: list[Source],
     *,
     drop_reason_for: Callable[[Candidate], str | None] = _always_alive,
-    youtube_live: Callable[[Iterable[str]], Mapping[str, str] | None] = _no_yt_live,
+    youtube_live: Callable[[Iterable[str]], Mapping[str, str | None]] = _no_yt_live,
     intervals: Mapping[str, float] | None = None,
     clock: _Clock | None = None,
     merges: list[list[CatalogueEntry]] | None = None,
@@ -130,7 +130,7 @@ def _build(
     sources: list[Source],
     *,
     drop_reason_for: Callable[[Candidate], str | None],
-    youtube_live: Callable[[Iterable[str]], Mapping[str, str] | None],
+    youtube_live: Callable[[Iterable[str]], Mapping[str, str | None]],
     history: dict[str, Hist],
     exclude_categories: frozenset[str] = _NO_EXCLUDE,
     max_parallel_sources: int = 4,
@@ -1805,19 +1805,19 @@ class _YtPagesSrc(_PagesSrc):
     ("second_check", "refetched"),
     [
         (_no_yt_live, ["https://s/0", "https://s/1"]),  # off air: may be a new embed
-        (lambda _ids: None, []),  # couldn't ask: says nothing about the pages
+        (dict.fromkeys, []),  # couldn't ask: says nothing about the pages
     ],
 )
 def test_a_failed_youtube_check_leaves_page_records_alone(
     tmp_path: Path,
-    second_check: Callable[[Iterable[str]], Mapping[str, str] | None],
+    second_check: Callable[[Iterable[str]], Mapping[str, str | None]],
     refetched: list[str],
 ) -> None:
     clock = _Clock()
     src = _YtPagesSrc(PageCache(store.Store(tmp_path / "s.db"), "paged", clock=clock))
     checks = iter([_all_yt_live, second_check, _all_yt_live])
 
-    def youtube_live(ids: Iterable[str]) -> Mapping[str, str] | None:
+    def youtube_live(ids: Iterable[str]) -> Mapping[str, str | None]:
         return next(checks)(ids)
 
     s = _scheduler([src], youtube_live=youtube_live, clock=clock)
@@ -1843,7 +1843,7 @@ def test_a_failed_youtube_check_drops_its_cams_as_unreachable(
         entries = _build(
             [_Src("cxtvlive", [yt, hls])],
             drop_reason_for=_always_alive,
-            youtube_live=lambda _ids: None,
+            youtube_live=dict.fromkeys,
             history={},
         )
     assert [e.target_url for e in entries] == ["https://cdn/b.m3u8"]

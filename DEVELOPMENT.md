@@ -326,10 +326,23 @@ playlist's first variant, is dead, isn't HLS, or is an *empty* playlist — an e
 CDN token typically answers 200 with a well-formed HLS document listing no segments,
 so content is checked, not the header; a variant that fails to fetch counts as dead
 only on a 404, 410 or 500), `unreachable` (a fetch got no answer: a timeout, a
-refused connection, DNS, the pacer's backoff, or a 429, 502, 503 or 504, or a
-YouTube Data API live check that failed, which logs `youtube live_ids failed`; it says
-nothing about the cam) and `yt-offline` (the YouTube Data API says it isn't live — a
-spike across every source at once means a Data API problem, not a cam problem).
+refused connection, DNS, the pacer's backoff, or a 429, 502, 503 or 504; it says
+nothing about the cam) and `yt-offline` (the YouTube Data API says it isn't live).
+
+A failed YouTube Data API live check (a dead connection after its one retry, or the
+day's quota gone) logs `youtube live_ids failed` at `WARNING`, saying how many cams it
+answered from their last verdict under 6 hours old; the rest drop as `unreachable`
+across every source at once, and that spike means a Data API problem, not a cam
+problem:
+
+```text
+youtube live_ids failed — HttpError: <HttpError 403 ...>; 5301 of 5309 answered from the last 6h, 8 unreachable
+```
+
+A Data API call that fails on its connection, as the pooled one does after the egress
+changes, is retried once on a fresh client and says so at `INFO`
+(`youtube: retrying on a fresh client after BrokenPipeError`); an API error is never
+retried.
 
 At `DEBUG` you additionally get per-request access logging (minus `/health`) and the
 per-cam detail behind those counts: the specific target URLs with no extractor, each

@@ -463,11 +463,14 @@ The app is two phases, decoupled by the live catalogue (`app.LiveCatalogue`):
   NAT forgets it, so the first call after one fails even on a client rebuilt since the
   last failure: a call that fails on the connection (an `OSError`) is retried once on
   the fresh client (`YoutubeApiSource._execute`), and an API error never is, since it
-  reached YouTube and a retry only spends quota. A live check that still fails returns
-  None, and its cams drop as `unreachable`, not `yt-offline`: not being able to ask
-  says nothing about a cam, and a `yt-offline` verdict would make every such page
-  record due within a day (all of tomarigi's) and silently drop the YouTube cams of a
-  mixed source below its empty-guard. Note
+  reached YouTube and a retry only spends quota. A live check that still fails (or a
+  day's quota gone) answers from each video's last answer under 6h old
+  (`app._youtube_live_for`), the risk of a broadcast ending meanwhile being the one a
+  refresh interval already carries, and a video with none drops as `unreachable`,
+  never `yt-offline`: not being able to ask says nothing about a cam, and a
+  `yt-offline` verdict would make every such page record due within a day (all of
+  tomarigi's) and drop the YouTube cams of a mixed source silently, below its
+  empty-guard. Without a client every YouTube cam is `unreachable`. Note
   `videos.list` (1 unit) can succeed while `search.list` (100 units) fails, so "one
   YouTube call works" doesn't rule out quota.
 - **Every env var the docs promise must be in `docker-compose.yml`'s `environment:`

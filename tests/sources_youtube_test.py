@@ -213,13 +213,17 @@ def _failing_first(
 _BROKEN_PIPE = BrokenPipeError(32, "Broken pipe")
 
 
-def test_discover_retries_a_broken_pipe_on_a_fresh_client() -> None:
+def test_discover_retries_a_broken_pipe_on_a_fresh_client(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
     factory, built = _failing_first(
         _BROKEN_PIPE, then=_FakeClient(search=[{"items": [_item("aaaaaaaaaaa")]}])
     )
-    cands = list(_source(factory, query="cam").discover())
+    with caplog.at_level(logging.INFO, logger="webcam-aggregator.sources.youtube"):
+        cands = list(_source(factory, query="cam").discover())
     assert [c.predisc_key for c in cands] == ["yt:aaaaaaaaaaa"]
     assert len(built) == 2
+    assert "retrying on a fresh client after BrokenPipeError" in caplog.text
 
 
 def test_live_ids_retries_a_broken_pipe_on_a_fresh_client() -> None:
@@ -255,6 +259,17 @@ def test_an_api_error_is_not_retried(call: str) -> None:
         with pytest.raises(_DeniedError):
             src.live_ids(["a"])
     assert len(built) == 1
+    src.live_ids(["a"])  # the failed client was still dropped
+    assert len(built) == 2
+
+
+def test_live_ids_asks_in_chunks_of_fifty() -> None:
+    client = _FakeClient(videos=[{"items": []}])
+    ids = [f"vid{n:08d}" for n in range(120)]
+    _source(lambda: client, query="cam").live_ids(ids)
+    sent = [str(call["id"]).split(",") for call in client.videos().calls]
+    assert [len(chunk) for chunk in sent] == [50, 50, 20]
+    assert [i for chunk in sent for i in chunk] == ids
 
 
 def test_client_is_built_lazily_and_reused_while_healthy() -> None:

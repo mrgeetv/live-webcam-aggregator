@@ -815,30 +815,64 @@ def _apply_budgets(
         )
 
 
+# How long a live check's answer about a video stands in for one that couldn't ask.
+_YT_VERDICT_KEEP_SECONDS = 6 * 3600
+
+
 def _youtube_live_for(
-    yt_source: YoutubeApiSource | None,
-) -> Callable[[Iterable[str]], dict[str, str] | None]:
+    yt_source: YoutubeApiSource | None, clock: Callable[[], float] = time.time
+) -> Callable[[Iterable[str]], Mapping[str, str | None]]:
     """Build the refreshes' YouTube live check: live video id -> category name.
 
-    None when the Data API couldn't be asked, which says nothing about the cams.
+    An id YouTube couldn't be asked about maps to None, which says nothing about the
+    cam. A check that fails answers from each video's last answer instead, while that
+    is under `_YT_VERDICT_KEEP_SECONDS` old, so one failed call doesn't empty every
+    source's YouTube cams. The refreshes call it one at a time, so its memory needs no
+    lock of its own.
     """
+    answers: dict[str, tuple[str | None, float]] = {}  # id -> (category if live, when)
 
-    def youtube_live(ids: Iterable[str]) -> dict[str, str] | None:
+    def from_memory(ids: list[str], now: float) -> dict[str, str | None]:
+        out: dict[str, str | None] = {}
+        for vid in ids:
+            known = answers.get(vid)
+            if known is None or now - known[1] > _YT_VERDICT_KEEP_SECONDS:
+                out[vid] = None
+            elif known[0] is not None:
+                out[vid] = known[0]
+        return out
+
+    def youtube_live(video_ids: Iterable[str]) -> Mapping[str, str | None]:
+        ids = list(video_ids)
+        now = clock()
         if yt_source is None:
-            return {}
+            return dict.fromkeys(ids)
         try:
-            return yt_source.live_ids(ids)
+            live = yt_source.live_ids(ids)
         except Exception as exc:  # noqa: BLE001 - see below
-            # A YouTube quota/transient error must not abort the refresh: its YT cams
-            # drop as unreachable this time, and its other cams still ship.
+            # A YouTube quota/transient error must not abort the refresh.
             # No log.exception: a traceback ends in str(exc), and HttpError's str
             # prints the request URI, which carries the developer key.
+            out = from_memory(ids, now)
+            unknown = sum(v is None for v in out.values())
             log.warning(
-                "youtube live_ids failed; treating YT cams as unreachable — %s: %s",
+                "youtube live_ids failed — %s: %s; %d of %d answered from the last "
+                "%dh, %d unreachable",
                 type(exc).__name__,
                 scrub(str(exc)),
+                len(ids) - unknown,
+                len(ids),
+                _YT_VERDICT_KEEP_SECONDS // 3600,
+                unknown,
             )
-            return None
+            return out
+        for vid in ids:
+            answers[vid] = (live.get(vid), now)
+        for vid in [
+            v for v, (_, at) in answers.items() if now - at > _YT_VERDICT_KEEP_SECONDS
+        ]:
+            del answers[vid]
+        return live
 
     return youtube_live
 

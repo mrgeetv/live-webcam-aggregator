@@ -101,7 +101,7 @@ def _to_entry(c: Candidate, cam_id: str) -> CatalogueEntry:
     )
 
 
-def _apply_yt_category(c: Candidate, live: Mapping[str, str]) -> Candidate:
+def _apply_yt_category(c: Candidate, live: Mapping[str, str | None]) -> Candidate:
     # YouTube-source cams carry no category until here; fill it from the live lookup.
     # Scoped to youtube-api so a worldcams/cxtvlive yt-embed keeps its scraped
     # category; cross-source dedup priority resolves the rest.
@@ -291,15 +291,17 @@ class VerdictTable:
         self._verdicts = {}
         self._lock = threading.Lock()
 
-    def drop_reason(self, c: Candidate, live: Mapping[str, str] | None) -> str | None:
+    def drop_reason(self, c: Candidate, live: Mapping[str, str | None]) -> str | None:
         """Return why `c` is dropped, or None to keep it.
 
-        `live` holds the live YouTube ids, or is None when YouTube couldn't be asked.
+        `live` maps each live YouTube id to its category, and an id YouTube couldn't
+        be asked about to None; an id it lacks is off air.
         """
         if c.predisc_key and c.predisc_key.startswith("yt:"):
-            if live is None:
-                return UNREACHABLE
-            return None if c.predisc_key[3:] in live else YT_OFFLINE
+            vid = c.predisc_key[3:]
+            if vid not in live:
+                return YT_OFFLINE
+            return UNREACHABLE if live[vid] is None else None
         # Key on target_url, NOT predisc_key: the probe fetches target_url and its
         # verdict is a property of that exact URL. predisc_key is a lossy MERGE
         # identity (it strips auth tokens, and feratel:<id> collapses every URL shape
@@ -328,7 +330,7 @@ def _tally(
     name: str,
     cands: list[Candidate],
     reasons: list[str | None],
-    live: Mapping[str, str],
+    live: Mapping[str, str | None],
 ) -> _SourceResult:
     """Sort a source's candidates into kept ones and counted drops."""
     kept: list[Candidate] = []
@@ -430,7 +432,7 @@ _STALE_RECORD = frozenset({DEAD_MANIFEST, RESOLVE_FAILED})
 def _refresh(
     src: Source,
     verdicts: VerdictTable,
-    youtube_live: Callable[[Iterable[str]], Mapping[str, str] | None],
+    youtube_live: Callable[[Iterable[str]], Mapping[str, str | None]],
     yt_lock: threading.Lock,
 ) -> _SourceResult:
     """Discover one source's cams and liveness-check them.
@@ -470,7 +472,7 @@ def _refresh(
                     if r == YT_OFFLINE
                 },
             )
-        return _tally(src.name, cands, reasons, live or {})
+        return _tally(src.name, cands, reasons, live)
     except Exception:
         log.exception("source %s liveness filter failed", src.name)
         return _SourceResult(src.name, [], len(cands), crashed=True)
@@ -510,7 +512,7 @@ class Scheduler:
     history: dict[str, Hist]
     intervals: dict[str, float]
     _sources: list[Source]
-    _youtube_live: Callable[[Iterable[str]], Mapping[str, str] | None]
+    _youtube_live: Callable[[Iterable[str]], Mapping[str, str | None]]
     _on_merge: Callable[[list[CatalogueEntry]], None]
     _exclude: frozenset[str]
     _max: int
@@ -531,7 +533,7 @@ class Scheduler:
         intervals: Mapping[str, float],
         *,
         drop_reason_for: Callable[[Candidate], str | None],
-        youtube_live: Callable[[Iterable[str]], Mapping[str, str] | None],
+        youtube_live: Callable[[Iterable[str]], Mapping[str, str | None]],
         on_merge: Callable[[list[CatalogueEntry]], None],
         store: Store,
         exclude_categories: frozenset[str] = _NO_EXCLUDE,

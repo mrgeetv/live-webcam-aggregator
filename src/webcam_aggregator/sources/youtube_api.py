@@ -75,7 +75,8 @@ class YoutubeApiSource:
         # its pool lane, and live_ids() (videos.list) invoked from EVERY other source's
         # liveness phase. Without serialising, two threads share one TLS socket and it
         # corrupts (SSLError RECORD_LAYER_FAILURE / a None read). This lock guards each
-        # round-trip — held only around .execute(), never across discover()'s yields.
+        # call in `_execute`, its retry and client rebuild included, never across
+        # discover()'s yields.
         self._lock = threading.Lock()
 
     @property
@@ -97,8 +98,11 @@ class YoutubeApiSource:
         with self._lock:
             try:
                 return request(self._client).execute()
-            except OSError:
+            except OSError as exc:
                 self._drop_client()
+                log.info(
+                    "youtube: retrying on a fresh client after %s", type(exc).__name__
+                )
             except Exception:
                 self._drop_client()
                 raise
@@ -184,10 +188,10 @@ class YoutubeApiSource:
         live: dict[str, str] = {}
         for i in range(0, len(ids), 50):
             chunk = ids[i : i + 50]
-            ids = ",".join(chunk)
+            joined = ",".join(chunk)
             resp = self._execute(
-                lambda c, ids=ids: c.videos().list(
-                    part="snippet,liveStreamingDetails", id=ids
+                lambda c, joined=joined: c.videos().list(
+                    part="snippet,liveStreamingDetails", id=joined
                 )
             )
             for it in resp.get("items", []):
