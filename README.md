@@ -133,7 +133,8 @@ Notes:
   instant); other sources are near-instant.
 - There's no EPG; webcams have no schedule, so they appear as channels without a guide.
 - Each channel carries a stable `tvg-id`, so favourites stay linked to the right cam
-  across catalogue refreshes, even as the total channel count changes.
+  across catalogue refreshes and restarts, even as the total channel count changes or
+  the sources that list a cam come and go.
 - Tested with HLS/ExoPlayer-based players (e.g. TiViMate, VLC). Try one channel first
   to confirm your player + network path.
 
@@ -276,7 +277,8 @@ older than twice its source's interval (or dated in the future, after a clock
 correction) is dropped rather than served, and that source refreshes first.
 
 - **Everything in it can be rebuilt.** Losing it costs one cold start (the 20–30
-  minutes above), never data. Deleting the files in the directory is a safe reset,
+  minutes above), never data, though a cam several sources list may come back under
+  a new channel id, so a favourite of it needs setting again. Deleting the files in the directory is a safe reset,
   and makes every source refresh on the next start; delete the files, not the
   directory, which Docker would recreate owned by root. It needs no
   backup; if you take one anyway, use `sqlite3 webcam-aggregator.db ".backup copy.db"`

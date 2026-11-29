@@ -78,4 +78,14 @@ MIGRATIONS: tuple[tuple[str, ...], ...] = (
             shrunk_reads INTEGER NOT NULL DEFAULT 0
         ) STRICT""",
     ),
+    (  # 3 -> 4
+        # Each copy's own id -> the id its cam was last served under, so a cam keeps
+        # its id when the copy it came from leaves the merge; `last_seen` (unix
+        # seconds) ages out the copies that stay gone.
+        """CREATE TABLE cam_alias (
+            copy_id TEXT PRIMARY KEY,
+            cam_id TEXT NOT NULL,
+            last_seen INTEGER NOT NULL
+        ) STRICT, WITHOUT ROWID""",
+    ),
 )

@@ -1790,3 +1790,80 @@ def test_a_reused_page_whose_cam_fails_liveness_is_fetched_again(
     _finish_all(s, s.tick())
 
     assert src.fetched == refetched
+
+
+def _shared(source: str) -> Candidate:
+    return _make_candidate(
+        source=source, key="hls:shared", page=f"https://{source}/a", target="yt-a"
+    )
+
+
+def _id_of_shared(entries: list[CatalogueEntry]) -> str:
+    (cam,) = [e for e in entries if e.target_url == "yt-a"]
+    return cam.id
+
+
+def test_a_merged_cam_keeps_its_id_while_its_winning_copy_is_away() -> None:
+    clock = _Clock()
+    worldcams = _Src("worldcams", [_shared("worldcams"), *_cams("worldcams", 3)])
+    srcs: list[Source] = [_Src("youtube-api", [_shared("youtube-api")]), worldcams]
+    merges: list[list[CatalogueEntry]] = []
+    s = _scheduler(srcs, clock=clock, merges=merges)
+    _finish_all(s, s.tick())
+    served = _id_of_shared(merges[-1])
+
+    worldcams._c = _cams("worldcams", 3)  # pyright: ignore[reportPrivateUsage]
+    clock.advance(6)
+    _finish_all(s, s.tick())
+    assert _id_of_shared(merges[-1]) == served
+
+    worldcams._c = [  # pyright: ignore[reportPrivateUsage]
+        _shared("worldcams"),
+        *_cams("worldcams", 3),
+    ]
+    clock.advance(6)
+    _finish_all(s, s.tick())
+    assert _id_of_shared(merges[-1]) == served
+
+
+def test_a_restart_keeps_a_merged_cam_id_when_its_winning_copy_is_over_age(
+    tmp_path: Path,
+) -> None:
+    db = tmp_path / "s.db"
+    clock = _Clock()
+    srcs: list[Source] = [
+        _Src("youtube-api", [_shared("youtube-api")]),
+        _Src("worldcams", [_shared("worldcams")]),
+    ]
+    intervals = {"youtube-api": 6, "worldcams": 1}
+    first: list[list[CatalogueEntry]] = []
+    s = _restart(db, srcs, clock, merges=first, intervals=intervals)
+    _finish_all(s, s.tick())
+
+    clock.advance(3)  # worldcams' set is now over age, youtube-api's is not
+    after: list[list[CatalogueEntry]] = []
+    _restart(db, srcs, clock, merges=after, intervals=intervals)
+    assert [e.source for e in after[0]] == ["youtube-api"]
+    assert _id_of_shared(after[0]) == _id_of_shared(first[-1])
+
+
+def test_a_merged_cam_keeps_its_id_when_every_copy_is_over_age_at_a_restart(
+    tmp_path: Path,
+) -> None:
+    db = tmp_path / "s.db"
+    clock = _Clock()
+    srcs: list[Source] = [
+        _Src("explore", _cams("explore", 1)),
+        _Src("youtube-api", [_shared("youtube-api")]),
+        _Src("worldcams", [_shared("worldcams")]),
+    ]
+    intervals = {"explore": 6, "youtube-api": 1, "worldcams": 1}
+    first: list[list[CatalogueEntry]] = []
+    s = _restart(db, srcs, clock, merges=first, intervals=intervals)
+    _finish_all(s, s.tick())
+
+    clock.advance(3)  # both copies' sets are over age; explore's is not
+    after: list[list[CatalogueEntry]] = []
+    s2 = _restart(db, srcs, clock, merges=after, intervals=intervals)
+    _finish_all(s2, s2.tick())
+    assert _id_of_shared(after[-1]) == _id_of_shared(first[-1])
