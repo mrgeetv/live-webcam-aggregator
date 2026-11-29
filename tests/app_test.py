@@ -487,3 +487,93 @@ def test_sigterm_removes_a_storeless_store(tmp_path: Path) -> None:
         proc.kill()
         proc.wait()
     assert not any(tmp_path.iterdir())
+
+
+# ---------------------------------------------------------------------------
+# log_to_file: the persistent copy of the log under /data
+# ---------------------------------------------------------------------------
+
+
+@pytest.fixture
+def our_logger_at_info() -> Iterator[logging.Logger]:
+    """Set the app's logger to INFO, as main() leaves it, restoring it afterwards."""
+    ours = logging.getLogger("webcam-aggregator")
+    before = ours.level
+    ours.setLevel(logging.INFO)
+    yield ours
+    ours.setLevel(before)
+
+
+@pytest.fixture
+def file_handlers() -> Iterator[list[logging.Handler]]:
+    """Collect the root handlers a test adds; remove and close them after."""
+    added: list[logging.Handler] = []
+    yield added
+    for h in added:
+        logging.getLogger().removeHandler(h)
+        h.close()
+
+
+def test_log_to_file_writes_our_info_lines(
+    tmp_path: Path,
+    our_logger_at_info: logging.Logger,
+    file_handlers: list[logging.Handler],
+) -> None:
+    path = tmp_path / "app.log"
+    handler = _app.log_to_file(path)
+    assert handler is not None
+    file_handlers.append(handler)
+    our_logger_at_info.getChild("catalogue").info("skyline: 12 kept / 20 discovered")
+    handler.flush()
+    assert "INFO [webcam-aggregator.catalogue] skyline: 12 kept / 20 discovered" in (
+        path.read_text()
+    )
+
+
+def test_log_to_file_redacts_credentials(
+    tmp_path: Path,
+    our_logger_at_info: logging.Logger,
+    file_handlers: list[logging.Handler],
+) -> None:
+    path = tmp_path / "app.log"
+    handler = _app.log_to_file(path)
+    assert handler is not None
+    file_handlers.append(handler)
+    our_logger_at_info.warning(
+        "search failed: %s", "https://youtube.googleapis.com/v3/search?key=SECRETVALUE"
+    )
+    handler.flush()
+    text = path.read_text()
+    assert "search?key=REDACTED" in text
+    assert "SECRETVALUE" not in text
+
+
+def test_log_to_file_rotates_at_its_cap(
+    tmp_path: Path,
+    our_logger_at_info: logging.Logger,
+    file_handlers: list[logging.Handler],
+) -> None:
+    path = tmp_path / "app.log"
+    handler = _app.log_to_file(path, max_bytes=200, backups=2)
+    assert handler is not None
+    file_handlers.append(handler)
+    for n in range(20):
+        our_logger_at_info.info("line %d of a log that outgrows its cap", n)
+    handler.flush()
+    assert sorted(p.name for p in tmp_path.iterdir()) == [
+        "app.log",
+        "app.log.1",
+        "app.log.2",
+    ]
+    assert path.stat().st_size <= 200
+    assert "line 19 " in path.read_text()
+
+
+def test_log_to_file_that_cant_open_warns_and_carries_on(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    path = tmp_path / "missing-dir" / "app.log"
+    with caplog.at_level(logging.WARNING, logger="webcam-aggregator"):
+        assert _app.log_to_file(path) is None
+    assert f"log: can't write {path}" in caplog.text
+    assert "logging to stdout only" in caplog.text

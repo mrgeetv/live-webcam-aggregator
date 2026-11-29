@@ -284,6 +284,12 @@ correction) is dropped rather than served, and that source refreshes first.
   directory, which Docker would recreate owned by root. It needs no
   backup; if you take one anyway, use `sqlite3 webcam-aggregator.db ".backup copy.db"`
   or `VACUUM INTO`, never a file copy while the app is running.
+- **The log is kept there too.** Every line the app prints also goes to
+  `/data/webcam-aggregator.log`, rotated at 10 MB with five older files kept
+  (`.log.1` the newest), so about 60 MB at most. `docker compose logs` loses its
+  history whenever the container is recreated (every `docker compose up --build`);
+  this file doesn't. If it can't be written, startup logs a warning and the app logs
+  to stdout only.
 - **Mount a directory, never the file.** SQLite keeps `-wal` and `-shm` files beside
   the DB, and they must live on the same filesystem. Create the directory and give it
   to the container's user (uid 65532) before the first start:

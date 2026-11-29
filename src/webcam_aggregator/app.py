@@ -5,6 +5,7 @@ from __future__ import annotations
 import contextlib
 import json
 import logging
+import logging.handlers
 import os
 import signal
 import sys
@@ -996,6 +997,35 @@ def stop_on_sigterm(store: Store) -> None:
     signal.signal(signal.SIGTERM, stop)
 
 
+_LOG_FORMAT = "%(asctime)s %(levelname)s [%(name)s] %(message)s"
+
+# Beside the store, so a redeploy that recreates the container keeps the log history
+# its own log driver loses.
+LOG_PATH = DB_PATH.parent / "webcam-aggregator.log"
+
+
+def log_to_file(
+    path: Path, *, max_bytes: int = 10_000_000, backups: int = 5
+) -> logging.Handler | None:
+    """Copy every log line to a rotating file at `path`, `backups` kept beside it."""
+    try:
+        handler = logging.handlers.RotatingFileHandler(
+            path, maxBytes=max_bytes, backupCount=backups, encoding="utf-8"
+        )
+    except OSError as exc:
+        log.warning(
+            "log: can't write %s (%s: %s); logging to stdout only",
+            path,
+            type(exc).__name__,
+            exc.strerror,
+        )
+        return None
+    handler.setFormatter(logging.Formatter(_LOG_FORMAT))
+    handler.addFilter(RedactingFilter())
+    logging.getLogger().addHandler(handler)
+    return handler
+
+
 def main() -> None:
     """Serve HTTP and refresh each source on its interval."""
     # Root stays at WARNING so third-party libs (googleapiclient, urllib3) never
@@ -1003,17 +1033,18 @@ def main() -> None:
     # our own loggers honour LOG_LEVEL.
     logging.basicConfig(
         level=logging.WARNING,
-        format="%(asctime)s %(levelname)s [%(name)s] %(message)s",
-    )
-    cfg = config.load()
-    logging.getLogger("webcam-aggregator").setLevel(
-        getattr(logging, cfg.log_level, logging.INFO)
+        format=_LOG_FORMAT,
     )
     # Backstop for credentials in log output. On the HANDLER, not the logger: a logger's
     # filters only see records logged directly on it, and every module here logs through
     # a child logger (webcam-aggregator.catalogue, .fetch, .sources.youtube, …).
     for handler in logging.getLogger().handlers:
         handler.addFilter(RedactingFilter())
+    log_to_file(LOG_PATH)
+    cfg = config.load()
+    logging.getLogger("webcam-aggregator").setLevel(
+        getattr(logging, cfg.log_level, logging.INFO)
+    )
     app = build_app(cfg)
     stop_on_sigterm(app.store)
 
