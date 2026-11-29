@@ -875,7 +875,14 @@ The app is two phases, decoupled by the live catalogue (`app.LiveCatalogue`):
 **The store** (`store.py`) is a SQLite file at the hard-coded `/data/webcam-aggregator.db`
 holding only re-derivable data, so losing it costs a cold start, never correctness
 (the one thing a cold start can't rebuild is which id a merged cam was served under,
-so those may change once).
+so those may change once). The log is copied beside it, to a rotating
+`/data/webcam-aggregator.log` (`app.log_to_file`, 10 MB × 5 kept), because a
+recreated container loses its Docker log; the same lines as the container log
+(stderr) at the same `LOG_LEVEL`. It doesn't depend on the store: it opens whenever
+the file can, and a file that can't open logs a WARNING and leaves the container log
+as the only one. A write that fails later logs one WARNING and one INFO when it
+heals (`app._LogFile`), never the stdlib's traceback per line, which on a full disk
+would bury the container log.
 Rules that must survive refactors:
 
 - `store` owns every connection, pragma and transaction; nothing else imports
@@ -970,8 +977,9 @@ the request URI and `HttpError.__str__` (which IS its `__repr__`) prints that UR
 `log.exception` on any Data API failure writes `YOUTUBE_API_KEY` to disk (a traceback
 ends in `str(exc)`). Never `log.exception` a googleapiclient error, and never `%s` one raw:
 log `type(exc).__name__` plus `logging_redaction.scrub(str(exc))`. `RedactingFilter`
-(installed on the root **handler** in `main()`, because a logger's filters only see
-records logged directly on it and every module uses a child logger) is the backstop,
+(installed on each root **handler**, the container log's in `main()` and the log file's in
+`log_to_file`, because a logger's filters only see records logged directly on it and
+every module uses a child logger; a new handler needs its own) is the backstop,
 not the primary defence — fix the call site too.
 
 **Tests:** files are `*_test.py` (the `name-tests-test` hook rejects `test_*.py`).

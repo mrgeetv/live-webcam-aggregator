@@ -5,6 +5,7 @@ from __future__ import annotations
 import contextlib
 import json
 import logging
+import logging.handlers
 import os
 import signal
 import sys
@@ -996,6 +997,73 @@ def stop_on_sigterm(store: Store) -> None:
     signal.signal(signal.SIGTERM, stop)
 
 
+_LOG_FORMAT = "%(asctime)s %(levelname)s [%(name)s] %(message)s"
+
+# Beside the store, so a redeploy that recreates the container keeps the log history
+# its own log driver loses.
+LOG_PATH = DB_PATH.parent / "webcam-aggregator.log"
+
+
+class _LogFile(logging.handlers.RotatingFileHandler):
+    """A rotating log file that says once when its writes fail, and once when they heal.
+
+    The stdlib default prints a traceback per failed line, which on a full disk buries
+    the container log, the only one still writing.
+    """
+
+    _failing: bool = False
+    _ok: bool = True
+
+    @override
+    def emit(self, record: logging.LogRecord) -> None:
+        self._ok = True
+        super().emit(record)
+        if self._ok and self._failing:
+            self._failing = False
+            log.info("log: writing %s again", self.baseFilename)
+
+    @override
+    def handleError(self, record: logging.LogRecord) -> None:
+        self._ok = False
+        if self._failing:
+            return
+        # Set first: this WARNING comes back through this handler.
+        self._failing = True
+        exc = sys.exc_info()[1]
+        log.warning(
+            "log: can't write %s (%s: %s); it misses lines until it writes again",
+            self.baseFilename,
+            type(exc).__name__,
+            exc,
+        )
+
+
+def log_to_file(
+    path: Path, *, max_bytes: int = 10_000_000, backups: int = 5
+) -> logging.Handler | None:
+    """Copy every log line to a rotating file at `path`, `backups` kept beside it."""
+    try:
+        handler = _LogFile(
+            path,
+            maxBytes=max_bytes,
+            backupCount=backups,
+            encoding="utf-8",
+            errors="backslashreplace",
+        )
+    except OSError as exc:
+        log.warning(
+            "log: can't write %s (%s: %s); logging to the container log only",
+            path,
+            type(exc).__name__,
+            exc.strerror,
+        )
+        return None
+    handler.setFormatter(logging.Formatter(_LOG_FORMAT))
+    handler.addFilter(RedactingFilter())
+    logging.getLogger().addHandler(handler)
+    return handler
+
+
 def main() -> None:
     """Serve HTTP and refresh each source on its interval."""
     # Root stays at WARNING so third-party libs (googleapiclient, urllib3) never
@@ -1003,17 +1071,18 @@ def main() -> None:
     # our own loggers honour LOG_LEVEL.
     logging.basicConfig(
         level=logging.WARNING,
-        format="%(asctime)s %(levelname)s [%(name)s] %(message)s",
-    )
-    cfg = config.load()
-    logging.getLogger("webcam-aggregator").setLevel(
-        getattr(logging, cfg.log_level, logging.INFO)
+        format=_LOG_FORMAT,
     )
     # Backstop for credentials in log output. On the HANDLER, not the logger: a logger's
     # filters only see records logged directly on it, and every module here logs through
     # a child logger (webcam-aggregator.catalogue, .fetch, .sources.youtube, …).
     for handler in logging.getLogger().handlers:
         handler.addFilter(RedactingFilter())
+    log_to_file(LOG_PATH)
+    cfg = config.load()
+    logging.getLogger("webcam-aggregator").setLevel(
+        getattr(logging, cfg.log_level, logging.INFO)
+    )
     app = build_app(cfg)
     stop_on_sigterm(app.store)
 

@@ -279,11 +279,19 @@ correction) is dropped rather than served, and that source refreshes first.
 
 - **Everything in it can be rebuilt.** Losing it costs one cold start (the 20–30
   minutes above), never data, though a cam several sources list may come back under
-  a new channel id, so a favourite of it needs setting again. Deleting the files in the directory is a safe reset,
-  and makes every source refresh on the next start; delete the files, not the
-  directory, which Docker would recreate owned by root. It needs no
+  a new channel id, so a favourite of it needs setting again. Deleting the store's
+  files (`webcam-aggregator.db*`) is a safe reset, and makes every source refresh on
+  the next start; delete the files, not the directory, which Docker would recreate
+  owned by root. It needs no
   backup; if you take one anyway, use `sqlite3 webcam-aggregator.db ".backup copy.db"`
   or `VACUUM INTO`, never a file copy while the app is running.
+- **The log is kept there too.** Every log line also goes to
+  `/data/webcam-aggregator.log`, rotated at 10 MB with five older files kept
+  (`.log.1` the newest), so about 60 MB at most. `docker compose logs` loses its
+  history whenever the container is recreated (every `docker compose up --build`);
+  this file doesn't. If it can't be opened, startup logs a warning and only the
+  container log carries on; if writing to it fails later (a full disk), one warning
+  says so and another when it writes again.
 - **Mount a directory, never the file.** SQLite keeps `-wal` and `-shm` files beside
   the DB, and they must live on the same filesystem. Create the directory and give it
   to the container's user (uid 65532) before the first start:

@@ -125,8 +125,11 @@ def _scrub_arg(value: object) -> object:
     return cleaned if cleaned != text else value
 
 
+_TRACEBACK = logging.Formatter()
+
+
 class RedactingFilter(logging.Filter):
-    """Strip credential query params from a record's message and its args.
+    """Strip credential query params from a record's message, args and traceback.
 
     Attach to the root HANDLER, not to a logger: a logger's filters only see records
     logged directly on it, and every module here uses a child logger
@@ -142,4 +145,9 @@ class RedactingFilter(logging.Filter):
             record.args = tuple(_scrub_arg(a) for a in args)
         elif isinstance(args, dict):
             record.args = {k: _scrub_arg(v) for k, v in args.items()}
+        if record.exc_info and not record.exc_text:
+            # A Formatter reuses exc_text rather than formatting the exception again.
+            record.exc_text = _TRACEBACK.formatException(record.exc_info)
+        if record.exc_text:
+            record.exc_text = scrub(record.exc_text)
         return True

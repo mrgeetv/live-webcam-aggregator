@@ -67,14 +67,15 @@ COPY --from=builder /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/ca-certifi
 # Copy application package
 COPY src/webcam_aggregator/ ./src/webcam_aggregator/
 
-# The store lives in /data, owned by the runtime user so it can write there; mount a
-# host directory over it to keep the store across a container recreate.
+# The store and the log file live in /data, owned by the runtime user so it can write
+# there; mount a host directory over it to keep them across a container recreate.
 COPY --from=builder --chown=65532:65532 /data-dir /data
 
 # Run as a non-root user (defense-in-depth). Numeric UID works on both the DHI
 # runtime (nonroot is 65532) and the local python:alpine image (no /etc/passwd entry
 # needed). HOME=/tmp gives yt-dlp/deno a writable cache dir. The app writes its store
-# to /data (to /tmp when it can't), and /app/src + /deps are world-readable.
+# and log file to /data (when it can't, the store goes to /tmp and the log file
+# nowhere), and /app/src + /deps are world-readable.
 ENV HOME=/tmp
 USER 65532:65532
 
