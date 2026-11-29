@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import re
 from dataclasses import replace
 from typing import TYPE_CHECKING, override
@@ -17,6 +18,8 @@ from webcam_aggregator.sources.base import (
 
 if TYPE_CHECKING:
     from webcam_aggregator.models import Candidate
+
+log = logging.getLogger("webcam-aggregator.cxtvlive")
 
 _BASE = "https://www.cxtvlive.com/live-camera/"
 _SITEMAP = "https://www.cxtvlive.com/sitemap.php"
@@ -75,12 +78,13 @@ class CxtvliveSource(HtmlScraperSource[str]):
         self._by_slug = {}
         slugs: list[str] = []
         raw = self._fetch.get(_MAP)
-        if raw:
+        if raw is not None:
             try:
                 data = json.loads(raw)
             except ValueError:
-                data = {}
-            for p in data.get("p", []):
+                data = None
+            entries = data.get("p") if isinstance(data, dict) else None
+            for p in entries if isinstance(entries, list) else []:
                 if not isinstance(p, list) or len(p) < _FEED_FIELDS:
                     continue
                 name, slug, geo, cats = p[2], p[3], p[5], p[7]
@@ -92,8 +96,14 @@ class CxtvliveSource(HtmlScraperSource[str]):
                     _geo_parts(geo),
                 )
                 slugs.append(slug)
-        sitemap = self._fetch.get(_SITEMAP) or ""
-        slugs.extend(_SLUG.findall(sitemap))
+            if not slugs:
+                _say_empty("map feed", raw)
+        sitemap = self._fetch.get(_SITEMAP)
+        if sitemap is not None:
+            found = _SLUG.findall(sitemap)
+            if not found:
+                _say_empty("sitemap", sitemap)
+            slugs.extend(found)
         seen: set[str] = set()
         return [_BASE + s for s in slugs if not (s in seen or seen.add(s))]
 
@@ -126,3 +136,14 @@ class CxtvliveSource(HtmlScraperSource[str]):
         else:
             title = with_location(title_base, url, drop=drop)
         return replace(cam, title=title, category=category)
+
+
+def _say_empty(index: str, body: str) -> None:
+    # An index that answers yet lists nothing empties the source; what it sent is
+    # the only clue whether that was an empty set, a challenge or an error page.
+    log.warning(
+        "cxtvlive: %s answered but listed no cams: %d bytes, starting %r",
+        index,
+        len(body.encode()),
+        body[:120],
+    )

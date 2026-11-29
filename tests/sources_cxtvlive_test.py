@@ -1,11 +1,14 @@
 from __future__ import annotations
 
 import json
+import logging
 from typing import TYPE_CHECKING
 
 from webcam_aggregator.sources.cxtvlive import CxtvliveSource
 
 if TYPE_CHECKING:
+    import pytest
+
     from webcam_aggregator.fetch import FetcherProtocol
 
 _MAP_URL = "https://www.cxtvlive.com/data/cxl_mapa.php"
@@ -157,3 +160,41 @@ def test_page_with_no_streamable_media_is_dropped() -> None:
         }
     )
     assert list(CxtvliveSource(fetch=f).discover()) == []
+
+
+def test_an_index_answer_that_lists_no_cams_says_what_it_was(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    challenge = "<!DOCTYPE html><html><head><title>Just a moment...</title>" + "x" * 500
+    f: FetcherProtocol = _FakeFetcher(
+        {_MAP_URL: '{"n": 0, "p": []}', _SITEMAP_URL: challenge}
+    )
+    with caplog.at_level(logging.WARNING, logger="webcam-aggregator.cxtvlive"):
+        assert list(CxtvliveSource(fetch=f).discover()) == []
+    assert [r.getMessage() for r in caplog.records] == [
+        (
+            "cxtvlive: map feed answered but listed no cams: 17 bytes, starting "
+            """'{"n": 0, "p": []}'"""
+        ),
+        (
+            f"cxtvlive: sitemap answered but listed no cams: {len(challenge)} bytes,"
+            f" starting {challenge[:120]!r}"
+        ),
+    ]
+
+
+def test_an_index_that_lists_cams_logs_nothing(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    f: FetcherProtocol = _FakeFetcher(
+        {_MAP_URL: '{"n": 0, "p": []}', _SITEMAP_URL: f"<loc>{_CAM}a-cam</loc>"}
+    )
+    with caplog.at_level(logging.WARNING, logger="webcam-aggregator.cxtvlive"):
+        list(CxtvliveSource(fetch=f).discover())
+    assert "sitemap" not in caplog.text
+
+
+def test_a_map_feed_of_the_wrong_shape_lists_no_cams() -> None:
+    for body in ("[]", '{"p": 5}', "null"):
+        f: FetcherProtocol = _FakeFetcher({_MAP_URL: body, _SITEMAP_URL: ""})
+        assert list(CxtvliveSource(fetch=f).discover()) == []
