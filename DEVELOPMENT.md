@@ -202,6 +202,7 @@ live-webcam-aggregator/
 │       │   ├── ipcamlive.py    # IPCamLive extractor
 │       │   ├── earthcam.py     # EarthCam extractor (page -> HLS)
 │       │   ├── hdontap.py      # HDOnTap extractor (cam page player-data -> tokened HLS)
+│       │   ├── in2thebeach.py  # in2thebeach camviewer page -> open HLS
 │       │   ├── ozolio.py       # Ozolio extractor (relay session API -> Wowza HLS)
 │       │   ├── skyline.py      # SkylineWebcams extractor (cam page -> hd-auth HLS)
 │       │   ├── viewsurf.py     # Viewsurf extractor (joada embed uuid -> HLS)
@@ -569,7 +570,7 @@ Data API failure writes the key to disk (a traceback ends in `str(exc)`). Log
 Third-party CDN tokens are treated differently: `serving.loggable()` trims resolved
 upstream URLs to `scheme://host/path` at `INFO`, keeping only the query params that
 name a cam, each on its own site (YouTube's `v=`, feratel's `cam=`, ipcamlive's
-`alias=`, wetmet's `uid=`, viewsurf's `uuid=`); a googlevideo URL carries its token
+`alias=`, wetmet's `uid=`, viewsurf's `uuid=`, in2thebeach's `id=`); a googlevideo URL carries its token
 and our egress IP in the path, so that is cut to the route, video id and format
 (`itag/<n>`). At `DEBUG`
 it keeps the full URL,
