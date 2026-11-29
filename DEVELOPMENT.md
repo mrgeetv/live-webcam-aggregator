@@ -64,7 +64,7 @@ Configure these in your `.env` file or pass directly to docker-compose.
 | `SOURCE_INTERVAL_HOURS` | per source | `name=hours,…` overrides of each source's refresh interval (its `interval_hours`); an unknown name or bad value warns and that source keeps its default |
 | `SEARCH_QUERY` | built-in webcam query | YouTube search terms (`\|`=OR, space=AND, `-`=exclude) |
 | `YOUTUBE_API_KEY` | (required) | YouTube Data API v3 key |
-| `YOUTUBE_BITRATE_CAP` | `true` | `true` makes yt-dlp prefer a YouTube HLS format of at most ~4.7 Mbps (a 1080p30), falling back to the best HLS; `false` always takes the best |
+| `YOUTUBE_BITRATE_CAP` | `true` | `true` makes yt-dlp prefer an HLS format of at most ~4.7 Mbps (a light 1080p30; a 1080p60 or a heavy ~5.4 Mbps 1080p30 steps down a level), falling back to the best HLS; `false` always takes the best. Covers every yt-dlp cam: YouTube, Twitch, Dailymotion |
 
 ### Using the Run Script
 
@@ -427,9 +427,10 @@ part drops no records.
 
 ### Playback failures
 
-Every resolve on the serve path logs, at `INFO`, what the player is handed, trimmed
-as in *Secrets in logs*. For a YouTube cam the `itag/<n>` names the format: 96 is
-1080p30, 300 is 720p60 and 301 is 1080p60 (see `YOUTUBE_BITRATE_CAP`):
+Every YouTube resolve on the serve path logs, at `INFO`, what the player is handed,
+trimmed as in *Secrets in logs* (other cams' resolves log at `DEBUG`, since many
+re-resolve every minute while watched). The `itag/<n>` names the format: 95 is
+720p30, 96 is 1080p30, 300 is 720p60 and 301 is 1080p60 (see `YOUTUBE_BITRATE_CAP`):
 
 ```text
 resolved 352558519e936196 -> https://manifest.googlevideo.com/api/manifest/hls_playlist/id/oT7SngrdgGE.1/itag/300

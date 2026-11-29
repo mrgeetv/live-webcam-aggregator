@@ -40,7 +40,7 @@ class Config:
     exclude_categories: frozenset[str]
     proxy_youtube: bool
     max_parallel_sources: int
-    youtube_bitrate_cap: bool = True
+    youtube_bitrate_cap: bool
     # Per-source interval overrides in hours, by source name. Names are checked
     # against the real sources where they are known (app wiring), not here.
     source_interval_hours: dict[str, float] = field(default_factory=dict[str, float])

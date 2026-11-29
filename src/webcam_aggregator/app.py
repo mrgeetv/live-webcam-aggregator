@@ -616,7 +616,7 @@ def source_status_for(scheduler: Scheduler, now: float) -> dict[str, Any]:
 
 
 def _build_resolvers(
-    pacer: HostPacer, *, refreshes: int, cap_youtube_bitrate: bool = True
+    pacer: HostPacer, *, refreshes: int, cap_youtube_bitrate: bool
 ) -> tuple[ResolveCache, Callable[[str, str], Resolved], FetchStats]:
     """Build the serve-time resolve cache and the build-time resolve, from one factory.
 

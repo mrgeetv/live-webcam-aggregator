@@ -203,19 +203,25 @@ def test_wetmet_missing_m3u8_raises() -> None:
 
 # Fuerteventura airport's muxed HLS ladder above 360p: no 1080p30, a 1080p60 at
 # 5.5 Mbps that a slow line can't keep up with.
-_SIXTY_FPS_LADDER = [
+_SIXTY_FPS_LADDER: list[tuple[str, int, int, int | None]] = [
     ("94", 480, 30, 1283),
     ("300", 720, 60, 2922),
     ("301", 1080, 60, 5553),
 ]
-_THIRTY_FPS_LADDER = [
+_THIRTY_FPS_LADDER: list[tuple[str, int, int, int | None]] = [
     ("94", 480, 30, 1283),
     ("95", 720, 30, 2448),
     ("96", 1080, 30, 4561),
 ]
+# YouTube's other declared ladder: its 1080p30 is as heavy as the first's 1080p60.
+_HEAVY_THIRTY_FPS_LADDER: list[tuple[str, int, int, int | None]] = [
+    ("94", 480, 30, 1283),
+    ("95", 720, 30, 2969),
+    ("96", 1080, 30, 5421),
+]
 
 
-def _picked(ladder: list[tuple[str, int, int, int]], *, cap: bool) -> str:
+def _picked(ladder: list[tuple[str, int, int, int | None]], *, cap: bool) -> str:
     captured: list[str] = []
 
     def _run(argv: list[str]) -> str:
@@ -249,8 +255,20 @@ def test_ytdlp_bitrate_cap_steps_a_1080p60_cam_down_to_720p60() -> None:
     assert _picked(_SIXTY_FPS_LADDER, cap=True) == "300"
 
 
-def test_ytdlp_bitrate_cap_leaves_a_1080p30_cam_alone() -> None:
+def test_ytdlp_bitrate_cap_leaves_a_light_1080p30_cam_alone() -> None:
     assert _picked(_THIRTY_FPS_LADDER, cap=True) == "96"
+
+
+def test_ytdlp_bitrate_cap_steps_a_heavy_1080p30_cam_down_to_720p30() -> None:
+    assert _picked(_HEAVY_THIRTY_FPS_LADDER, cap=True) == "95"
+
+
+def test_ytdlp_bitrate_cap_takes_the_best_when_nothing_is_under_it() -> None:
+    assert _picked([("301", 1080, 60, 5553)], cap=True) == "301"
+
+
+def test_ytdlp_bitrate_cap_passes_a_format_with_no_stated_bitrate() -> None:
+    assert _picked([("94", 480, 30, 1283), ("96", 1080, 30, None)], cap=True) == "96"
 
 
 def test_ytdlp_without_the_cap_takes_the_best_hls() -> None:

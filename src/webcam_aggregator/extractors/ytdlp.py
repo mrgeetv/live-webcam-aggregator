@@ -56,8 +56,10 @@ def _default_run(argv: list[str]) -> str:
 # Prefer an HLS (m3u8) format: some live streams default to a DASH .mpd, which the
 # HLS proxy can't serve. Fall back to the best of any kind if there is no HLS.
 _BEST_HLS = "b[protocol*=m3u8]/b"
-# A 1080p30 live stream runs about 4.6 Mbps and a 1080p60 one about 5.5; a format
-# with no bitrate stated passes (`?`).
+# A ceiling on what one player must keep up with, since it gets one format and can't
+# step down: YouTube's lighter ladder keeps its 1080p30 (~4.6 Mbps), while its
+# 1080p60s and the heavier ladder's 1080p30 (~5.4 Mbps and up) take the next one
+# down. A format with no bitrate stated passes (`?`).
 _CAPPED = "b[protocol*=m3u8][tbr<=?4700]/"
 
 

@@ -69,7 +69,7 @@ def trim_url(url: str, *, keep_ids: bool = True) -> str:
 
 
 def _googlevideo_path(path: str) -> str:
-    """Cut a googlevideo path to its route and video id.
+    """Cut a googlevideo path to its route, video id and format.
 
     After the route the path is key/value pairs carrying the playback credentials
     (`ip/<our egress IP>`, `sig/…`), so of those only `id/<video>.<n>` and the format,

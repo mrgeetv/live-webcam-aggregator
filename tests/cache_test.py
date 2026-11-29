@@ -325,3 +325,13 @@ def test_a_fresh_resolve_logs_what_it_will_serve(
             "https://manifest.googlevideo.com/api/manifest/hls_playlist/id/v.1/itag/300"
         )
     ]
+
+
+def test_a_fresh_resolve_off_youtube_logs_nothing_at_info(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    url = "https://hd-auth.skylinewebcams.com/live.m3u8?a=token"
+    cache = ResolveCache(lambda _i, _t: _resolved(url, ttl=60), clock=_Clock())
+    with caplog.at_level(logging.INFO, logger="webcam-aggregator.cache"):
+        cache.get("e1", "https://www.skylinewebcams.com/en/webcam/x.html")
+    assert not [r for r in caplog.records if r.levelno >= logging.INFO]
