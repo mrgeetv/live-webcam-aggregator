@@ -1,7 +1,9 @@
 from __future__ import annotations
 
+import logging
 import threading
 import time
+from typing import TYPE_CHECKING
 
 from webcam_aggregator.cache import (
     DEFAULT_TTL,
@@ -11,6 +13,9 @@ from webcam_aggregator.cache import (
     ResolveCache,
 )
 from webcam_aggregator.extractors.base import Resolved
+
+if TYPE_CHECKING:
+    import pytest
 
 
 class _Clock:
@@ -300,3 +305,23 @@ def test_non_positive_ttl_not_cached() -> None:
     cache.get("cam", "http://t")
     cache.get("cam", "http://t")  # ttl<=0 → not cached → resolves again
     assert calls == 2
+
+
+def test_a_fresh_resolve_logs_what_it_will_serve(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    url = (
+        "https://manifest.googlevideo.com/api/manifest/hls_playlist"
+        "/ip/1.2.3.4/id/v.1/itag/300/sig/S"
+    )
+    cache = ResolveCache(lambda _i, _t: _resolved(url), clock=_Clock())
+    with caplog.at_level(logging.INFO):
+        cache.get("e1", "https://youtube.com/watch?v=v")
+        cache.get("e1", "https://youtube.com/watch?v=v")  # cached: no second line
+    lines = [r.getMessage() for r in caplog.records if "resolved" in r.getMessage()]
+    assert lines == [
+        (
+            "resolved e1 -> "
+            "https://manifest.googlevideo.com/api/manifest/hls_playlist/id/v.1/itag/300"
+        )
+    ]

@@ -64,6 +64,7 @@ Configure these in your `.env` file or pass directly to docker-compose.
 | `SOURCE_INTERVAL_HOURS` | per source | `name=hours,…` overrides of each source's refresh interval (its `interval_hours`); an unknown name or bad value warns and that source keeps its default |
 | `SEARCH_QUERY` | built-in webcam query | YouTube search terms (`\|`=OR, space=AND, `-`=exclude) |
 | `YOUTUBE_API_KEY` | (required) | YouTube Data API v3 key |
+| `YOUTUBE_BITRATE_CAP` | `true` | `true` makes yt-dlp prefer a YouTube HLS format of at most ~4.7 Mbps (a 1080p30), falling back to the best HLS; `false` always takes the best |
 
 ### Using the Run Script
 
@@ -426,6 +427,14 @@ part drops no records.
 
 ### Playback failures
 
+Every resolve on the serve path logs, at `INFO`, what the player is handed, trimmed
+as in *Secrets in logs*. For a YouTube cam the `itag/<n>` names the format: 96 is
+1080p30, 300 is 720p60 and 301 is 1080p60 (see `YOUTUBE_BITRATE_CAP`):
+
+```text
+resolved 352558519e936196 -> https://manifest.googlevideo.com/api/manifest/hls_playlist/id/oT7SngrdgGE.1/itag/300
+```
+
 A player request the server refuses, or answers with an upstream error, logs one
 `WARNING` naming the stream id, the cam's target or the upstream URL (trimmed as in
 *Secrets in logs*), and why:
@@ -544,7 +553,8 @@ Third-party CDN tokens are treated differently: `serving.loggable()` trims resol
 upstream URLs to `scheme://host/path` at `INFO`, keeping only the query params that
 name a cam, each on its own site (YouTube's `v=`, feratel's `cam=`, ipcamlive's
 `alias=`, wetmet's `uid=`, viewsurf's `uuid=`); a googlevideo URL carries its token
-and our egress IP in the path, so that is cut to the route and video id. At `DEBUG`
+and our egress IP in the path, so that is cut to the route, video id and format
+(`itag/<n>`). At `DEBUG`
 it keeps the full URL,
 where the token is usually the thing you're debugging. The same rule covers the
 aggregated `top resolve failures` details: any URL an extractor error quotes has its
@@ -563,7 +573,8 @@ never touches a cam that already has a real or `Unmapped` category.
 
 Suspect config logs a `WARNING` at startup rather than failing silently: a non-numeric
 `SCRAPE_WORKERS`/`MAX_PARALLEL_SOURCES`, a bad entry or unknown source name in
-`SOURCE_INTERVAL_HOURS` or `SOURCE_BUDGET`, a non-`true`/`false` `PROXY_YOUTUBE`, an
+`SOURCE_INTERVAL_HOURS` or `SOURCE_BUDGET`, a non-`true`/`false` `PROXY_YOUTUBE` or
+`YOUTUBE_BITRATE_CAP`, an
 unknown `LOG_LEVEL`, a `localhost` `PUBLIC_BASE_URL` (unreachable by remote players),
 an unknown name in `EXCLUDE_CATEGORIES`, or a `CATALOGUE_INTERVAL_HOURS` that is still
 set (it no longer does anything).

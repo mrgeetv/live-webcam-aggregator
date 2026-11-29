@@ -40,6 +40,7 @@ class Config:
     exclude_categories: frozenset[str]
     proxy_youtube: bool
     max_parallel_sources: int
+    youtube_bitrate_cap: bool = True
     # Per-source interval overrides in hours, by source name. Names are checked
     # against the real sources where they are known (app wiring), not here.
     source_interval_hours: dict[str, float] = field(default_factory=dict[str, float])
@@ -157,6 +158,7 @@ def load(env: dict[str, str] | None = None) -> Config:
         log_level=e.get("LOG_LEVEL", "INFO").strip().upper() or "INFO",
         exclude_categories=_csv_set(e.get("EXCLUDE_CATEGORIES", "")),
         proxy_youtube=_bool_env(e, "PROXY_YOUTUBE", default=False),
+        youtube_bitrate_cap=_bool_env(e, "YOUTUBE_BITRATE_CAP", default=True),
         max_parallel_sources=_int_env(e, "MAX_PARALLEL_SOURCES", 4, 1),
         source_interval_hours=_per_source_env(
             e, "SOURCE_INTERVAL_HOURS", float, "hours"

@@ -254,6 +254,7 @@ All via environment variables (see `.env.example`):
 | `SOURCE_INTERVAL_HOURS` | per source | Override sources' refresh intervals: `name=hours,…`, e.g. `skyline=48,explore=0.5` (names as in `/health`). An unknown name or bad value logs a warning and that source keeps its default |
 | `SEARCH_QUERY` | built-in webcam query | YouTube search terms (`\|`=OR, space=AND, `-`=exclude) |
 | `YOUTUBE_API_KEY` | (required) | YouTube Data API v3 key |
+| `YOUTUBE_BITRATE_CAP` | `true` | YouTube cams play the best stream at or under about 4.7 Mbps (a 1080p30), so a 1080p60 cam plays its 720p60 instead; a cam with nothing under that plays its best as before. `false` always takes the best |
 
 > **Resource usage:** budget **~4 GB** for the container. A catalogue of this size sits
 > under **~1 GB** between refreshes, and spikes **near 3 GB** when big sources refresh

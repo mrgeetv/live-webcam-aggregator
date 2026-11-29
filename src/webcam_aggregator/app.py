@@ -616,7 +616,7 @@ def source_status_for(scheduler: Scheduler, now: float) -> dict[str, Any]:
 
 
 def _build_resolvers(
-    pacer: HostPacer, *, refreshes: int
+    pacer: HostPacer, *, refreshes: int, cap_youtube_bitrate: bool = True
 ) -> tuple[ResolveCache, Callable[[str, str], Resolved], FetchStats]:
     """Build the serve-time resolve cache and the build-time resolve, from one factory.
 
@@ -637,7 +637,8 @@ def _build_resolvers(
         pacer=pacer,
         pool_size=refreshes * SCRAPE_WORKERS,
     )
-    ytdlp = YtDlpExtractor()  # stateless, shared across both sets
+    # stateless, shared across both sets
+    ytdlp = YtDlpExtractor(cap_bitrate=cap_youtube_bitrate)
     direct = DirectHls()
 
     def _extractor_set(f: Fetcher) -> dict[str, Extractor]:
@@ -903,7 +904,9 @@ def build_app(cfg: config.Config, db_path: Path = DB_PATH) -> App:
     # instead of re-entering the burst. Serve-side fetchers stay unpaced.
     pacer = HostPacer()
     cache, resolve_build, resolver_stats = _build_resolvers(
-        pacer, refreshes=cfg.max_parallel_sources
+        pacer,
+        refreshes=cfg.max_parallel_sources,
+        cap_youtube_bitrate=cfg.youtube_bitrate_cap,
     )
     yt_source = _youtube_source(cfg)
     store = open_store(db_path)
