@@ -19,6 +19,7 @@ from webcam_aggregator.models import (
     DEAD_MANIFEST,
     NO_EXTRACTOR,
     RESOLVE_FAILED,
+    UNREACHABLE,
     YT_OFFLINE,
     Candidate,
     CatalogueEntry,
@@ -290,9 +291,14 @@ class VerdictTable:
         self._verdicts = {}
         self._lock = threading.Lock()
 
-    def drop_reason(self, c: Candidate, live: Mapping[str, str]) -> str | None:
-        """Return why `c` is dropped, or None to keep it (`live`: the live yt ids)."""
+    def drop_reason(self, c: Candidate, live: Mapping[str, str] | None) -> str | None:
+        """Return why `c` is dropped, or None to keep it.
+
+        `live` holds the live YouTube ids, or is None when YouTube couldn't be asked.
+        """
         if c.predisc_key and c.predisc_key.startswith("yt:"):
+            if live is None:
+                return UNREACHABLE
             return None if c.predisc_key[3:] in live else YT_OFFLINE
         # Key on target_url, NOT predisc_key: the probe fetches target_url and its
         # verdict is a property of that exact URL. predisc_key is a lossy MERGE
@@ -424,7 +430,7 @@ _STALE_RECORD = frozenset({DEAD_MANIFEST, RESOLVE_FAILED})
 def _refresh(
     src: Source,
     verdicts: VerdictTable,
-    youtube_live: Callable[[Iterable[str]], Mapping[str, str]],
+    youtube_live: Callable[[Iterable[str]], Mapping[str, str] | None],
     yt_lock: threading.Lock,
 ) -> _SourceResult:
     """Discover one source's cams and liveness-check them.
@@ -445,7 +451,7 @@ def _refresh(
         ]
         # youtube_live hits the Data API through a shared client — serialise it.
         with yt_lock:
-            live: Mapping[str, str] = youtube_live(yt_ids) if yt_ids else {}
+            live = youtube_live(yt_ids) if yt_ids else {}
         reasons = thread_map(lambda c: verdicts.drop_reason(c, live), cands)
         if isinstance(src, HtmlScraperSource):
             # A reused page record whose cam fails liveness may only have gone stale
@@ -464,7 +470,7 @@ def _refresh(
                     if r == YT_OFFLINE
                 },
             )
-        return _tally(src.name, cands, reasons, live)
+        return _tally(src.name, cands, reasons, live or {})
     except Exception:
         log.exception("source %s liveness filter failed", src.name)
         return _SourceResult(src.name, [], len(cands), crashed=True)
@@ -504,7 +510,7 @@ class Scheduler:
     history: dict[str, Hist]
     intervals: dict[str, float]
     _sources: list[Source]
-    _youtube_live: Callable[[Iterable[str]], Mapping[str, str]]
+    _youtube_live: Callable[[Iterable[str]], Mapping[str, str] | None]
     _on_merge: Callable[[list[CatalogueEntry]], None]
     _exclude: frozenset[str]
     _max: int
@@ -525,7 +531,7 @@ class Scheduler:
         intervals: Mapping[str, float],
         *,
         drop_reason_for: Callable[[Candidate], str | None],
-        youtube_live: Callable[[Iterable[str]], Mapping[str, str]],
+        youtube_live: Callable[[Iterable[str]], Mapping[str, str] | None],
         on_merge: Callable[[list[CatalogueEntry]], None],
         store: Store,
         exclude_categories: frozenset[str] = _NO_EXCLUDE,

@@ -326,9 +326,10 @@ playlist's first variant, is dead, isn't HLS, or is an *empty* playlist — an e
 CDN token typically answers 200 with a well-formed HLS document listing no segments,
 so content is checked, not the header; a variant that fails to fetch counts as dead
 only on a 404, 410 or 500), `unreachable` (a fetch got no answer: a timeout, a
-refused connection, DNS, the pacer's backoff, or a 429, 502, 503 or 504; it says
-nothing about the cam) and `yt-offline` (the YouTube Data API says it isn't live — a spike across every
-source at once means a Data API problem, not a cam problem).
+refused connection, DNS, the pacer's backoff, or a 429, 502, 503 or 504, or a
+YouTube Data API live check that failed, which logs `youtube live_ids failed`; it says
+nothing about the cam) and `yt-offline` (the YouTube Data API says it isn't live — a
+spike across every source at once means a Data API problem, not a cam problem).
 
 At `DEBUG` you additionally get per-request access logging (minus `/health`) and the
 per-cam detail behind those counts: the specific target URLs with no extractor, each

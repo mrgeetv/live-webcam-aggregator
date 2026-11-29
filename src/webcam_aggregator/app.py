@@ -817,25 +817,28 @@ def _apply_budgets(
 
 def _youtube_live_for(
     yt_source: YoutubeApiSource | None,
-) -> Callable[[Iterable[str]], dict[str, str]]:
-    """Build the refreshes' YouTube live check: live video id -> category name."""
+) -> Callable[[Iterable[str]], dict[str, str] | None]:
+    """Build the refreshes' YouTube live check: live video id -> category name.
 
-    def youtube_live(ids: Iterable[str]) -> dict[str, str]:
+    None when the Data API couldn't be asked, which says nothing about the cams.
+    """
+
+    def youtube_live(ids: Iterable[str]) -> dict[str, str] | None:
         if yt_source is None:
             return {}
         try:
             return yt_source.live_ids(ids)
         except Exception as exc:  # noqa: BLE001 - see below
-            # A YouTube quota/transient error must not abort the refresh — just
-            # treat its YT cams as offline this time (its other cams still ship).
+            # A YouTube quota/transient error must not abort the refresh: its YT cams
+            # drop as unreachable this time, and its other cams still ship.
             # No log.exception: a traceback ends in str(exc), and HttpError's str
             # prints the request URI, which carries the developer key.
             log.warning(
-                "youtube live_ids failed; treating YT cams as offline — %s: %s",
+                "youtube live_ids failed; treating YT cams as unreachable — %s: %s",
                 type(exc).__name__,
                 scrub(str(exc)),
             )
-            return {}
+            return None
 
     return youtube_live
 

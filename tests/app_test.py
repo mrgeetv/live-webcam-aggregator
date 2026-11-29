@@ -8,7 +8,7 @@ import signal
 import subprocess
 import sys
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, NoReturn, override
+from typing import TYPE_CHECKING, Any, NoReturn, cast, override
 
 import googleapiclient.discovery
 import pytest
@@ -33,6 +33,8 @@ from webcam_aggregator.store import Store
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterator
+
+    from webcam_aggregator.sources.youtube_api import YoutubeApiSource
 
 # ---------------------------------------------------------------------------
 # origin_of helper — must return the scheme+host with trailing slash
@@ -641,3 +643,22 @@ def test_log_to_file_keeps_a_line_utf8_cant_encode(
     )
     handler.flush()
     assert "title Cam \\ud800 from a feed" in path.read_text()
+
+
+class _FailingYoutube:
+    """A YouTube source whose live check always fails."""
+
+    def live_ids(self, _ids: object) -> dict[str, str]:
+        raise BrokenPipeError(32, "Broken pipe")
+
+
+def test_a_failed_youtube_live_check_says_it_couldnt_ask(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    live = _app._youtube_live_for(  # pyright: ignore[reportPrivateUsage]
+        cast("YoutubeApiSource", cast("object", _FailingYoutube()))
+    )
+    with caplog.at_level(logging.WARNING, logger="webcam-aggregator"):
+        assert live(["AAA"]) is None
+    assert "youtube live_ids failed" in caplog.text
+    assert "BrokenPipeError" in caplog.text

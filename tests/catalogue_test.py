@@ -97,7 +97,7 @@ def _scheduler(
     sources: list[Source],
     *,
     drop_reason_for: Callable[[Candidate], str | None] = _always_alive,
-    youtube_live: Callable[[Iterable[str]], Mapping[str, str]] = _no_yt_live,
+    youtube_live: Callable[[Iterable[str]], Mapping[str, str] | None] = _no_yt_live,
     intervals: Mapping[str, float] | None = None,
     clock: _Clock | None = None,
     merges: list[list[CatalogueEntry]] | None = None,
@@ -130,7 +130,7 @@ def _build(
     sources: list[Source],
     *,
     drop_reason_for: Callable[[Candidate], str | None],
-    youtube_live: Callable[[Iterable[str]], Mapping[str, str]],
+    youtube_live: Callable[[Iterable[str]], Mapping[str, str] | None],
     history: dict[str, Hist],
     exclude_categories: frozenset[str] = _NO_EXCLUDE,
     max_parallel_sources: int = 4,
@@ -1790,6 +1790,64 @@ def test_a_reused_page_whose_cam_fails_liveness_is_fetched_again(
     _finish_all(s, s.tick())
 
     assert src.fetched == refetched
+
+
+class _YtPagesSrc(_PagesSrc):
+    """A page-cached scraper whose pages each embed one YouTube cam."""
+
+    @override
+    def get(self, url: str, _timeout: float = 20.0, /) -> str | None:
+        self.fetched.append(url)
+        return f"<iframe src='https://www.youtube.com/embed/vid{url[-1]}aaaaaaa'>"
+
+
+@pytest.mark.parametrize(
+    ("second_check", "refetched"),
+    [
+        (_no_yt_live, ["https://s/0", "https://s/1"]),  # off air: may be a new embed
+        (lambda _ids: None, []),  # couldn't ask: says nothing about the pages
+    ],
+)
+def test_a_failed_youtube_check_leaves_page_records_alone(
+    tmp_path: Path,
+    second_check: Callable[[Iterable[str]], Mapping[str, str] | None],
+    refetched: list[str],
+) -> None:
+    clock = _Clock()
+    src = _YtPagesSrc(PageCache(store.Store(tmp_path / "s.db"), "paged", clock=clock))
+    checks = iter([_all_yt_live, second_check, _all_yt_live])
+
+    def youtube_live(ids: Iterable[str]) -> Mapping[str, str] | None:
+        return next(checks)(ids)
+
+    s = _scheduler([src], youtube_live=youtube_live, clock=clock)
+    _finish_all(s, s.tick())  # fresh fetches
+    clock.advance(7)
+    _finish_all(s, s.tick())  # reused, then the second check
+    src.fetched.clear()
+    clock.advance(25)
+
+    _finish_all(s, s.tick())
+
+    assert src.fetched == refetched
+
+
+def test_a_failed_youtube_check_drops_its_cams_as_unreachable(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    yt = _make_candidate(
+        source="cxtvlive", key="yt:AAA", target="https://www.youtube.com/watch?v=AAA"
+    )
+    hls = _make_candidate(source="cxtvlive", key="hls:b", target="https://cdn/b.m3u8")
+    with caplog.at_level(logging.INFO, logger="webcam-aggregator.catalogue"):
+        entries = _build(
+            [_Src("cxtvlive", [yt, hls])],
+            drop_reason_for=_always_alive,
+            youtube_live=lambda _ids: None,
+            history={},
+        )
+    assert [e.target_url for e in entries] == ["https://cdn/b.m3u8"]
+    assert "dropped 1 (1x unreachable)" in caplog.text
 
 
 def _shared(source: str) -> Candidate:

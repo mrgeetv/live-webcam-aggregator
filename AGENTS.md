@@ -357,7 +357,8 @@ The app is two phases, decoupled by the live catalogue (`app.LiveCatalogue`):
 **Hard-won lessons (don't relearn these):**
 
 - **Anything that changes the egress IP (a VPN, a new host, a proxy) can get a scraper
-  blocked**, and the block does not look like an error. Two properties make it easy to
+  blocked** (and kills the Data API's pooled connection: see the wedged-connection
+  lesson below), and the block does not look like an error. Two properties make it easy to
   miss, which is why the per-source fetch/liveness aggregation above exists: a **total
   block produces very few requests** (a source that can't read its index never reaches
   its cam pages — skyline manages a dozen fetches), so anything ranking failures globally
@@ -457,7 +458,16 @@ The app is two phases, decoupled by the live catalogue (`app.LiveCatalogue`):
   does NOT fix this: googleapiclient retries via `http.request()`, which pulls the same
   wedged connection back out of that dict. The Http object has to be **replaced** —
   hence `YoutubeApiSource` taking a client **factory** and calling `_drop_client()` on
-  any failure (`build()` with `static_discovery=True` costs ~5 ms and no network). Note
+  any failure (`build()` with `static_discovery=True` costs ~5 ms and no network). An
+  idle pooled connection also dies whenever the egress changes (a VPN connecting) or a
+  NAT forgets it, so the first call after one fails even on a client rebuilt since the
+  last failure: a call that fails on the connection (an `OSError`) is retried once on
+  the fresh client (`YoutubeApiSource._execute`), and an API error never is, since it
+  reached YouTube and a retry only spends quota. A live check that still fails returns
+  None, and its cams drop as `unreachable`, not `yt-offline`: not being able to ask
+  says nothing about a cam, and a `yt-offline` verdict would make every such page
+  record due within a day (all of tomarigi's) and silently drop the YouTube cams of a
+  mixed source below its empty-guard. Note
   `videos.list` (1 unit) can succeed while `search.list` (100 units) fails, so "one
   YouTube call works" doesn't rule out quota.
 - **Every env var the docs promise must be in `docker-compose.yml`'s `environment:`
