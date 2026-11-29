@@ -756,7 +756,10 @@ The app is two phases, decoupled by the live catalogue (`app.LiveCatalogue`):
   does the relay's 2-call session dance (`ses.api?cmd=init` → `cmd=open`); the gate is the
   **`document=` query param, not Referer/Origin headers** — plain resolver fetch works.
   Filter `media != "LIVE"` / non-`/hls-live/` sources: those are canned media-library loops
-  ("ROLL"), not cameras. Relay host rotates per open and the Wowza session is minted for
+  ("ROLL"), not cameras. Init's `outputs` already carry `media` and `formats`, so a loop
+  or a cam without `M3U8` (some serve only stills or MJPEG, and an open for M3U8 404s) is
+  rejected before the open, naming why. An init 404 is a cam the relay no longer knows:
+  the site's own player gets the same 404. Relay host rotates per open and the Wowza session is minted for
   whoever fetches the manifest (the wetmet shape) → short TTL (180s) + `ozolio.com` in
   `_PROXY_SEGMENT_HOSTS`.
 

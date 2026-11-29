@@ -16,8 +16,14 @@ _INIT = """{
     "server": "https://relay.ozolio.com",
     "home": "https://www.ozolio.com/explore/BFWA000002E5"
   },
-  "outputs": [{"id": "1", "name": "Keauhou Bay, Hawaii", "media": "LIVE"}]
+  "outputs": [{"id": "1", "name": "Keauhou Bay, Hawaii", "media": "LIVE",
+               "formats": "MJPEG;IMAGE;M3U8;"}]
 }"""
+
+
+def _init(media: str, formats: str) -> str:
+    return _INIT.replace('"LIVE"', f'"{media}"').replace("MJPEG;IMAGE;M3U8;", formats)
+
 
 _LIVE_SOURCE = (
     "https://use01-smr05-relay.ozolio.com:443/hls-live/_definst_/"
@@ -132,3 +138,22 @@ def test_ozolio_error_messages_carry_no_url() -> None:
         with pytest.raises(ValueError, match="ozolio:") as exc:
             OzolioResolver(_fetch(init, opened, [])).resolve(target)
         assert "http" not in str(exc.value)
+
+
+@pytest.mark.parametrize(
+    ("media", "formats", "why"),
+    [
+        ("LIVE", "MJPEG;IMAGE;", "no HLS"),  # a camera serving stills and MJPEG only
+        ("ROLL", "IMAGE;", "canned loop"),
+        ("ROLL", "M3U8;", "canned loop"),
+    ],
+)
+def test_ozolio_init_says_why_a_cam_cannot_play_without_opening_it(
+    media: str, formats: str, why: str
+) -> None:
+    calls: list[str] = []
+    with pytest.raises(ValueError, match=why):
+        OzolioResolver(_fetch(_init(media, formats), _OPEN_LIVE, calls)).resolve(
+            _TARGET
+        )
+    assert len(calls) == 1  # init only: an open for M3U8 would answer 404
