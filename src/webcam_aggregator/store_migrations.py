@@ -86,6 +86,6 @@ MIGRATIONS: tuple[tuple[str, ...], ...] = (
             copy_id TEXT PRIMARY KEY,
             cam_id TEXT NOT NULL,
             last_seen INTEGER NOT NULL
-        ) STRICT""",
+        ) STRICT, WITHOUT ROWID""",
     ),
 )
