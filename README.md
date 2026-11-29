@@ -133,7 +133,8 @@ Notes:
   instant); other sources are near-instant.
 - There's no EPG; webcams have no schedule, so they appear as channels without a guide.
 - Each channel carries a stable `tvg-id`, so favourites stay linked to the right cam
-  across catalogue refreshes, even as the total channel count changes.
+  across catalogue refreshes and restarts, even as the total channel count changes or
+  the sources that list a cam come and go.
 - Tested with HLS/ExoPlayer-based players (e.g. TiViMate, VLC). Try one channel first
   to confirm your player + network path.
 

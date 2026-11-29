@@ -13,7 +13,7 @@ from typing import TYPE_CHECKING
 from urllib.parse import urlsplit
 
 from webcam_aggregator.categories import category_from_title, map_category
-from webcam_aggregator.dedup import dedupe
+from webcam_aggregator.dedup import assign_ids, dedupe
 from webcam_aggregator.fetch import CONN_ERROR, OK, TIMEOUT, thread_map
 from webcam_aggregator.models import (
     DEAD_MANIFEST,
@@ -22,7 +22,6 @@ from webcam_aggregator.models import (
     YT_OFFLINE,
     Candidate,
     CatalogueEntry,
-    stable_id,
 )
 from webcam_aggregator.sources.base import HtmlScraperSource, Source, decode_entities
 
@@ -80,14 +79,14 @@ def _with_decoded_title(c: Candidate) -> Candidate:
     return replace(c, title=decode_entities(c.title))
 
 
-def _to_entry(c: Candidate) -> CatalogueEntry:
+def _to_entry(c: Candidate, cam_id: str) -> CatalogueEntry:
     # A source that gave no category lands in "Other"; try to recover one from the title
     # before giving up. Only for "Other" — never override a real or "Unmapped" category.
     category = map_category(c.category)
     if category == "Other":
         category = category_from_title(c.title) or "Other"
     return CatalogueEntry(
-        id=stable_id(c),
+        id=cam_id,
         title=c.title or "(untitled)",
         category=category,
         source=c.source,
@@ -507,6 +506,8 @@ class Scheduler:
     _fetch_stats: Callable[[str], dict[str, dict[str, int]]] | None
     _clock: Callable[[], float]
     _store: Store
+    _aliases: dict[str, str]
+    _stored_aliases: dict[str, str]
     _verdicts: VerdictTable
     _yt_lock: threading.Lock
     _running: set[str]
@@ -544,6 +545,8 @@ class Scheduler:
         self._fetch_stats = fetch_stats
         self._clock = clock
         self._store = store
+        self._aliases = self._load_aliases()
+        self._stored_aliases = dict(self._aliases)
         self._verdicts = VerdictTable(drop_reason_for, clock)
         self._yt_lock = threading.Lock()
         self._running = set()
@@ -553,6 +556,28 @@ class Scheduler:
         )
         if self._load():
             self._merge()
+
+    def _load_aliases(self) -> dict[str, str]:
+        rows = self._store.read("SELECT copy_id, cam_id FROM cam_alias") or []
+        return dict(rows)
+
+    def _save_aliases(self) -> None:
+        new, old = self._aliases, self._stored_aliases
+        gone = [(k,) for k in old.keys() - new.keys()]
+        changed = [(k, v) for k, v in new.items() if old.get(k) != v]
+        if not gone and not changed:
+            return
+
+        def write(tx: Tx) -> None:
+            tx.executemany("DELETE FROM cam_alias WHERE copy_id = ?", gone)
+            tx.executemany(
+                "INSERT INTO cam_alias (copy_id, cam_id) VALUES (?, ?) "
+                "ON CONFLICT (copy_id) DO UPDATE SET cam_id = excluded.cam_id",
+                changed,
+            )
+
+        if self._store.write("the catalogue's ids", write):
+            self._stored_aliases = dict(new)
 
     def _load(self) -> bool:
         """Restore each source's last finished refresh from the store.
@@ -737,13 +762,17 @@ class Scheduler:
         # collapse back. Sources merge in their listed order, so dedup's ties break
         # the same way on every merge.
         kept_all = [c for s in self._sources for c in self.history[s.name].kept_set]
-        entries = [_to_entry(c) for c in dedupe(kept_all)]
+        merged = dedupe(kept_all)
+        ids, self._aliases = assign_ids(kept_all, merged, self._aliases)
+        entries = [_to_entry(c, i) for c, i in zip(merged, ids, strict=True)]
         if self._exclude:
             # exclude_categories is casefolded (config._csv_set) for case-insensitive
             # match
             entries = [e for e in entries if e.category.casefold() not in self._exclude]
         self._on_merge(entries)
         log.info("catalogue merged: %d entries", len(entries))
+        # After the swap, as with a refresh's save: playback never waits on the store.
+        self._save_aliases()
 
     def run_once(self) -> None:
         """Start whatever is due, then handle one finished refresh or wait for one."""

@@ -7,8 +7,11 @@ from functools import reduce
 from typing import TYPE_CHECKING
 
 from webcam_aggregator.categories import is_mapped
+from webcam_aggregator.models import stable_id
 
 if TYPE_CHECKING:
+    from collections.abc import Mapping
+
     from webcam_aggregator.models import Candidate
 
 _CAT_RANK = {"cxtvlive": 2, "worldcams": 1, "youtube-api": 0}
@@ -59,8 +62,47 @@ def dedupe(candidates: list[Candidate]) -> list[Candidate]:
     """
     groups: dict[str, list[Candidate]] = {}
     for c in candidates:
-        groups.setdefault(c.predisc_key or f"target:{c.target_url}", []).append(c)
+        groups.setdefault(_merge_key(c), []).append(c)
     return [_fold(copies) for copies in groups.values()]
+
+
+def _merge_key(c: Candidate) -> str:
+    return c.predisc_key or f"target:{c.target_url}"
+
+
+def assign_ids(
+    candidates: list[Candidate],
+    merged: list[Candidate],
+    aliases: Mapping[str, str],
+) -> tuple[list[str], dict[str, str]]:
+    """Return the id of each `dedupe(candidates)` cam, and the aliases to keep.
+
+    A cam's id is its merged copy's `stable_id` unless one of its copies was last
+    served under another id (`aliases` maps each copy's own id to the id its cam was
+    served under): then it keeps that one, so the id survives the copy it came from
+    leaving the merge. A cam split in two leaves the id with the copy it came from.
+    """
+    copies: dict[str, list[str]] = {}
+    for c in candidates:
+        copies.setdefault(_merge_key(c), []).append(stable_id(c))
+    groups = [copies[_merge_key(m)] for m in merged]
+    ids: list[str | None] = [None] * len(merged)
+    used: set[str] = set()
+    for i, own in enumerate(groups):
+        claimed = next((a for a in own if aliases.get(a) == a), None)
+        if claimed is not None:
+            ids[i] = claimed
+            used.add(claimed)
+    for i, own in enumerate(groups):
+        if ids[i] is None:
+            prior = [aliases[a] for a in own if a in aliases]
+            fallback = [stable_id(merged[i]), *own]
+            pick = next((a for a in [*prior, *fallback] if a not in used), fallback[0])
+            ids[i] = pick
+            used.add(pick)
+    served = [i for i in ids if i is not None]
+    kept = {a: cam for own, cam in zip(groups, served, strict=True) for a in own}
+    return served, kept
 
 
 def _fold(copies: list[Candidate]) -> Candidate:

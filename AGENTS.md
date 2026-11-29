@@ -50,7 +50,12 @@ The app is two phases, decoupled by the live catalogue (`app.LiveCatalogue`):
    better-ranked copy gives the title and the base → category exclusion → YouTube cams
    get their category from the Data API; scraped titles get location appended
    (`with_location`) → `CatalogueEntry`s with a stable id, swapped into the
-   `LiveCatalogue`. The guard, the source's log line and the merge all run on the
+   `LiveCatalogue`. The id (the playlist's `tvg-id` and `/stream/<id>`) is a copy's
+   `models.stable_id` (source, page, angle), and a merged cam keeps the one it was
+   last served under for as long as any of its copies is still there
+   (`dedup.assign_ids`, through the store's `cam_alias` map of each copy's id to its
+   cam's): otherwise the id would follow whichever copy wins the merge, and change
+   every time that source's copy came or went. The guard, the source's log line and the merge all run on the
    scheduler thread, one finished refresh at a time, so they need no lock. So does the
    commit after each refresh: the source's raw outcome, status, guard state, refresh
    times and whole kept set go to the store (below) in one transaction, and a refresh
