@@ -1004,17 +1004,55 @@ _LOG_FORMAT = "%(asctime)s %(levelname)s [%(name)s] %(message)s"
 LOG_PATH = DB_PATH.parent / "webcam-aggregator.log"
 
 
+class _LogFile(logging.handlers.RotatingFileHandler):
+    """A rotating log file that says once when its writes fail, and once when they heal.
+
+    The stdlib default prints a traceback per failed line, which on a full disk buries
+    the container log, the only one still writing.
+    """
+
+    _failing: bool = False
+    _ok: bool = True
+
+    @override
+    def emit(self, record: logging.LogRecord) -> None:
+        self._ok = True
+        super().emit(record)
+        if self._ok and self._failing:
+            self._failing = False
+            log.info("log: writing %s again", self.baseFilename)
+
+    @override
+    def handleError(self, record: logging.LogRecord) -> None:
+        self._ok = False
+        if self._failing:
+            return
+        # Set first: this WARNING comes back through this handler.
+        self._failing = True
+        exc = sys.exc_info()[1]
+        log.warning(
+            "log: can't write %s (%s: %s); it misses lines until it writes again",
+            self.baseFilename,
+            type(exc).__name__,
+            exc,
+        )
+
+
 def log_to_file(
     path: Path, *, max_bytes: int = 10_000_000, backups: int = 5
 ) -> logging.Handler | None:
     """Copy every log line to a rotating file at `path`, `backups` kept beside it."""
     try:
-        handler = logging.handlers.RotatingFileHandler(
-            path, maxBytes=max_bytes, backupCount=backups, encoding="utf-8"
+        handler = _LogFile(
+            path,
+            maxBytes=max_bytes,
+            backupCount=backups,
+            encoding="utf-8",
+            errors="backslashreplace",
         )
     except OSError as exc:
         log.warning(
-            "log: can't write %s (%s: %s); logging to stdout only",
+            "log: can't write %s (%s: %s); logging to the container log only",
             path,
             type(exc).__name__,
             exc.strerror,

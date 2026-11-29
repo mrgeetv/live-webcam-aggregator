@@ -38,10 +38,10 @@ package = false
 [tool.vulture]
 paths = ["src/webcam_aggregator"]
 # 60 catches dead functions, attributes and fields, not just the unused imports the
-# linter and type checker already report. The HTTP handler methods are called by
-# the stdlib server, so they look unused; ignore them by name.
+# linter and type checker already report. The HTTP and logging handler methods are
+# called by the stdlib, so they look unused; ignore them by name.
 min_confidence = 60
-ignore_names = ["do_GET", "log_message"]
+ignore_names = ["do_GET", "log_message", "handleError"]
 
 [tool.ruff]
 # Import roots: the package, the scripts the tests import, and the tests, which

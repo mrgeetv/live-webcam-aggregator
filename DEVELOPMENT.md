@@ -53,7 +53,7 @@ Configure these in your `.env` file or pass directly to docker-compose.
 
 | Variable | Default | Description |
 | -------- | ------- | ----------- |
-| `DATA_DIR` | `./data` | **Compose only** (not in `environment:`): the host directory mounted at `/data` for the store |
+| `DATA_DIR` | `./data` | **Compose only** (not in `environment:`): the host directory mounted at `/data` for the store and the log file |
 | `EXCLUDE_CATEGORIES` | (none) | Comma-separated categories to drop across all sources (case-insensitive) |
 | `LOG_LEVEL` | `INFO` | Logging verbosity: `DEBUG`, `INFO`, `WARNING`, `ERROR` |
 | `MAX_PARALLEL_SOURCES` | `4` | How many source refreshes (discover + liveness) run at once (min 1); total concurrency ≈ this × `SCRAPE_WORKERS` |
@@ -573,8 +573,8 @@ shedding: a rate-limited hour shows near-zero failed fetches but non-zero
 key in the request URI and `HttpError.__str__` prints that URI, so `log.exception` on a
 Data API failure writes the key to disk (a traceback ends in `str(exc)`). Log
 `type(exc).__name__` plus `logging_redaction.scrub(str(exc))` instead;
-`RedactingFilter` on each root handler (stdout and the log file) is the backstop, not
-the primary defence.
+`RedactingFilter` on each root handler (the container log's and the log file's) is the
+backstop, not the primary defence.
 
 Third-party CDN tokens are treated differently: `serving.loggable()` trims resolved
 upstream URLs to `scheme://host/path` at `INFO`, keeping only the query params that
@@ -630,7 +630,7 @@ five older files kept as `.log.1`–`.log.5`), which outlives a recreated contai
 so the refreshes before the last `docker compose up --build` are still there:
 
 ```bash
-tail -f data/webcam-aggregator.log
+tail -F data/webcam-aggregator.log    # -F: follows the name across a rotation
 grep WARNING data/webcam-aggregator.log*
 ```
 

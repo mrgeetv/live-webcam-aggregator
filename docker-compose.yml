@@ -24,7 +24,7 @@ services:
       - SCRAPE_WORKERS=${SCRAPE_WORKERS:-}
       - PROXY_YOUTUBE=${PROXY_YOUTUBE:-}
       - YOUTUBE_BITRATE_CAP=${YOUTUBE_BITRATE_CAP:-}
-    # The store. DATA_DIR is the host directory, read by compose itself, so it is
+    # The store and the log file. DATA_DIR is the host directory, read by compose itself, so it is
     # deliberately not in environment: above: the app always uses /data.
     volumes:
       - ${DATA_DIR:-./data}:/data

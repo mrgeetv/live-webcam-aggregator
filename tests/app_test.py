@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import errno
+import io
 import logging
 import os
 import signal
@@ -576,4 +578,66 @@ def test_log_to_file_that_cant_open_warns_and_carries_on(
     with caplog.at_level(logging.WARNING, logger="webcam-aggregator"):
         assert _app.log_to_file(path) is None
     assert f"log: can't write {path}" in caplog.text
-    assert "logging to stdout only" in caplog.text
+    assert "logging to the container log only" in caplog.text
+
+
+class _FlakyStream(io.StringIO):
+    """A log file's stream whose writes fail while `failing` is set."""
+
+    failing: bool = False
+
+    @override
+    def write(self, s: str, /) -> int:
+        if self.failing:
+            raise OSError(errno.ENOSPC, "No space left on device")
+        return super().write(s)
+
+
+def test_log_file_write_failures_warn_once_and_recover(
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+    capsys: pytest.CaptureFixture[str],
+    file_handlers: list[logging.Handler],
+) -> None:
+    handler = _app.log_to_file(tmp_path / "app.log")
+    assert isinstance(handler, logging.StreamHandler)
+    file_handlers.append(handler)
+    stream = _FlakyStream()
+    handler.setStream(stream)
+    ours = logging.getLogger("webcam-aggregator.catalogue")
+    with caplog.at_level(logging.INFO, logger="webcam-aggregator"):
+        stream.failing = True
+        for n in range(3):
+            ours.info("lost line %d", n)
+        stream.failing = False
+        ours.info("kept line")
+    assert caplog.text.count("can't write") == 1
+    assert "No space left on device" in caplog.text
+    assert caplog.text.count("log: writing") == 1
+    assert "--- Logging error ---" not in capsys.readouterr().err
+    assert "kept line" in stream.getvalue()
+    assert "lost line" not in stream.getvalue()
+
+
+def test_log_to_file_keeps_a_line_utf8_cant_encode(
+    tmp_path: Path, file_handlers: list[logging.Handler]
+) -> None:
+    path = tmp_path / "app.log"
+    handler = _app.log_to_file(path)
+    assert handler is not None
+    file_handlers.append(handler)
+    # Straight to the handler: pytest's own log capture can't carry a lone surrogate
+    # back from an xdist worker.
+    handler.handle(
+        logging.makeLogRecord(
+            {
+                "name": "webcam-aggregator",
+                "levelno": logging.INFO,
+                "levelname": "INFO",
+                "msg": "title %s from a feed",
+                "args": ("Cam \ud800",),
+            }
+        )
+    )
+    handler.flush()
+    assert "title Cam \\ud800 from a feed" in path.read_text()
