@@ -678,8 +678,12 @@ class _Crawl:
         self._cache.refused_streak = (
             self._cache.refused_streak + 1 if own in _BLOCK_SHAPED else 0
         )
-        if len(refused) == refused.maxlen and sum(refused) > _EARLY_STOP_SHARE * len(
-            refused
+        # Only a refusal stops: the window spans refreshes, and an answer must never
+        # stop a refresh on what the site did last time.
+        if (
+            own in _BLOCK_SHAPED
+            and len(refused) == refused.maxlen
+            and sum(refused) > _EARLY_STOP_SHARE * len(refused)
         ):
             stop.set()
         if own in _GONE:

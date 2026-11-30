@@ -1113,6 +1113,28 @@ def test_a_refresh_stops_fetching_when_most_fetches_are_refused(
     assert f"last 20 refused ({len(site.fetched)}x http-403; blocked?)" in (caplog.text)
 
 
+def test_a_refresh_after_a_stopped_one_fetches_on_while_nothing_is_refused(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(
+        page_cache, "thread_imap", partial(fetch_mod.thread_imap, workers=1)
+    )
+    db, clock, site = tmp_path / "s.db", _Clock(), _Site(_pages(100))
+    src = _cached(site, list(site.bodies), db, clock)
+    _refresh(src)
+    clock.now += 8 * _DAY
+    site.outcomes = dict.fromkeys(site.bodies, "http-403")
+    _refresh(src)  # blocked: stops early
+    site.outcomes = {}
+    site.fetched.clear()
+    caplog.clear()
+
+    _refresh(src)
+
+    assert len(site.fetched) == 100
+    assert "stopped fetching" not in caplog.text
+
+
 def test_gone_pages_never_stop_a_refresh(
     tmp_path: Path, caplog: pytest.LogCaptureFixture
 ) -> None:
