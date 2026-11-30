@@ -2,6 +2,16 @@
 
 All notable changes to this project will be documented in this file. See [Conventional Commits](https://conventionalcommits.org) for commit guidelines.
 
+## [2.14.21](https://github.com/mrgeetv/live-webcam-aggregator/compare/v2.14.20...v2.14.21) (2026-11-30)
+
+### Bug Fixes
+
+* **deps:** bump certifi from 2026.10.23 to 2026.11.20 in the python-runtime group ([#256](https://github.com/mrgeetv/live-webcam-aggregator/issues/256)) ([d97bce6](https://github.com/mrgeetv/live-webcam-aggregator/commit/d97bce62654dbf5f79ff47be0dcc0b37f140b298))
+
+### Maintenance
+
+* **deps:** bump types-psutil from 7.2.2.20261111 to 7.2.2.20261122 in the python-dev group ([#255](https://github.com/mrgeetv/live-webcam-aggregator/issues/255)) ([cc91651](https://github.com/mrgeetv/live-webcam-aggregator/commit/cc916510e863c33ff516d073929c0ee27b6a8f76))
+
 ## [2.14.20](https://github.com/mrgeetv/live-webcam-aggregator/compare/v2.14.19...v2.14.20) (2026-11-27)
 
 ### Bug Fixes
