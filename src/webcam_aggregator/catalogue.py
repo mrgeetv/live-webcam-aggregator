@@ -70,9 +70,9 @@ class Hist:
     # No per-host/per-reason detail here: that goes to the per-refresh log lines,
     # /health carries only these counts.
     status: str = "ok"
-    # Whether the last refresh served YouTube cams its live check couldn't ask about.
-    # In memory only: a restart allows one more carry.
-    yt_carried: bool = False
+    # Refreshes in a row whose YouTube live check couldn't ask about some cams. In
+    # memory only: a restart allows one more carry.
+    yt_unasked_streak: int = 0
     # When the last refresh finished (unix seconds) and how long it took; None until
     # the source's first refresh.
     last_refresh_at: float | None = None
@@ -372,42 +372,40 @@ def _tally(
     )
 
 
-def _carry_unasked(r: _SourceResult, h: Hist) -> tuple[list[Candidate], dict[str, int]]:
-    """Return the kept cams and drops, with unasked YouTube cams carried over once.
+def _carry_unasked(r: _SourceResult, h: Hist) -> list[Candidate]:
+    """Return the cams to serve: the kept ones, plus unasked YouTube cams carried once.
 
     The carried cams are the last refresh's copies of the YouTube cams this refresh's
     live check couldn't ask about. Not being able to ask says nothing about a cam, so
     its last verdict stands for one more interval: the same risk of a broadcast
-    ending that every interval carries.
+    ending that every interval carries. A second failure in a row drops them, from
+    the kept set too, so the empty-guard can't serve them a third interval.
     """
+    if r.crashed:
+        return r.kept
     if not r.unasked:
-        h.yt_carried = False
-        return r.kept, r.drop_reasons
-    if h.yt_carried:
+        h.yt_unasked_streak = 0
+        return r.kept
+    h.yt_unasked_streak += 1
+    if h.yt_unasked_streak > 1:
+        h.kept_set = [c for c in h.kept_set if c.predisc_key not in r.unasked]
         log.warning(
-            "%s: the YouTube live check couldn't ask 2 refreshes in a row; "
+            "%s: the YouTube live check couldn't ask %d refreshes in a row; "
             "%d YouTube cam(s) drop as unreachable",
             r.name,
+            h.yt_unasked_streak,
             sum(r.unasked.values()),
         )
-        return r.kept, r.drop_reasons
+        return r.kept
     carried = [c for c in h.kept_set if c.predisc_key in r.unasked]
-    if not carried:
-        return r.kept, r.drop_reasons
-    h.yt_carried = True
-    drops = dict(r.drop_reasons)
-    drops[UNREACHABLE] -= sum(
-        r.unasked[k] for k in {c.predisc_key for c in carried if c.predisc_key}
-    )
-    if not drops[UNREACHABLE]:
-        del drops[UNREACHABLE]
-    log.info(
-        "%s: the YouTube live check couldn't ask, so serving %d YouTube cam(s) "
-        "from its last refresh",
-        r.name,
-        len(carried),
-    )
-    return [*r.kept, *carried], drops
+    if carried:
+        log.info(
+            "%s: the YouTube live check couldn't ask, so serving %d YouTube cam(s) "
+            "from its last refresh",
+            r.name,
+            len(carried),
+        )
+    return [*r.kept, *carried]
 
 
 def _record_refresh(
@@ -415,11 +413,12 @@ def _record_refresh(
 ) -> list[Candidate]:
     """Log a source's refresh, update its history, and return the candidates to serve.
 
-    That is the new set, or the kept set while the empty-guard holds.
+    That is the new set (with any carried YouTube cams), or the kept set while the
+    empty-guard holds. The log line, status and /health count the RAW result.
     """
-    name, discovered, crashed = r.name, r.discovered, r.crashed
-    kept, drops = _carry_unasked(r, h)
-    warned = _log_source_outcome(name, len(kept), discovered, fetches, drops)
+    name, kept, discovered, crashed = r.name, r.kept, r.discovered, r.crashed
+    served = _carry_unasked(r, h)
+    warned = _log_source_outcome(name, len(kept), discovered, fetches, r.drop_reasons)
     _log_drop_detail(name, r.no_extractor_hosts, r.resolve_details)
     # Record the RAW result before the guard can mask it — /health alerts on this
     # (crashed, or 0 kept) even when the guard keeps serving the kept set.
@@ -454,7 +453,7 @@ def _record_refresh(
     collapsed = (
         h.last_count is not None
         and h.last_count > 0
-        and len(kept) < h.last_count * (1 - DROP_THRESHOLD)
+        and len(served) < h.last_count * (1 - DROP_THRESHOLD)
     )
     if collapsed:
         h.shrink_streak += 1
@@ -462,16 +461,16 @@ def _record_refresh(
             log.warning(
                 "%s collapsed to %d (< %.0f%% of last %d); keeping previous %d",
                 name,
-                len(kept),
+                len(served),
                 DROP_THRESHOLD * 100,
                 h.last_count,
                 len(h.kept_set),
             )
             return h.kept_set  # guard: reuse this source's kept set
     h.shrink_streak = 0
-    h.last_count = len(kept)
-    h.kept_set = kept
-    return kept
+    h.last_count = len(served)
+    h.kept_set = served
+    return served
 
 
 # The liveness verdicts that evict the page record a cam came from.

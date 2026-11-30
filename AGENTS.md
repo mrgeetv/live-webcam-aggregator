@@ -470,8 +470,12 @@ The app is two phases, decoupled by the live catalogue (`app.LiveCatalogue`):
   empty-guard. The scheduler then serves the source's own last copies of those cams
   for one refresh (`catalogue._carry_unasked`; a cam it didn't hold before drops as
   `unreachable`), the risk of a broadcast ending meanwhile being the one every
-  interval carries; a second failed check in a row drops them. The flag that counts
-  that lives in memory, so a restart allows one more carry. A memory of answers
+  interval carries. Like the guard's, the carry is served but not counted: the log
+  line, `status` and /health count what the refresh verified, so a failed check
+  shows at once. A second failed check in a row drops them from the kept set too, so
+  the guard can't serve them a third interval, and a crash between two failed checks
+  doesn't reset the count. The count lives in memory, so a restart allows one more
+  carry. A memory of answers
   across sources can't do this job: a source's checks are always more than its
   interval apart, since the next refresh starts an interval after the last one
   finished. Without a client no video is asked about. Note

@@ -1850,55 +1850,118 @@ def test_a_failed_youtube_check_drops_its_cams_as_unreachable(
     assert "dropped 1 (1x unreachable)" in caplog.text
 
 
+def _yt_cam(source: str, vid: str) -> Candidate:
+    url = f"https://www.youtube.com/watch?v={vid}"
+    return _make_candidate(source=source, key=f"yt:{vid}", page=url, target=url)
+
+
+def _checks(
+    *answers: Callable[[Iterable[str]], Mapping[str, str | None]],
+) -> Callable[[Iterable[str]], Mapping[str, str | None]]:
+    """Build a live check answering each call with the next of `answers`."""
+    left = iter(answers)
+
+    def check(ids: Iterable[str]) -> Mapping[str, str | None]:
+        return next(left)(ids)
+
+    return check
+
+
 def test_a_failed_youtube_check_serves_the_last_refresh_cams_once(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
     clock = _Clock()
-    yt = _make_candidate(
-        source="cxtvlive", key="yt:AAA", target="https://www.youtube.com/watch?v=AAA"
-    )
+    yt = _yt_cam("cxtvlive", "AAA")
     hls = [
         _make_candidate(source="cxtvlive", key=f"hls:{n}", target=f"https://cdn/{n}")
         for n in range(3)
     ]
-    checks = iter(
-        [_all_yt_live, dict.fromkeys, dict.fromkeys, _all_yt_live, dict.fromkeys]
-    )
-
-    def youtube_live(ids: Iterable[str]) -> Mapping[str, str | None]:
-        return next(checks)(ids)
-
     merges: list[list[CatalogueEntry]] = []
     s = _scheduler(
         [_Src("cxtvlive", [yt, *hls])],
-        youtube_live=youtube_live,
+        youtube_live=_checks(
+            _all_yt_live, dict.fromkeys, dict.fromkeys, _all_yt_live, dict.fromkeys
+        ),
         clock=clock,
         merges=merges,
     )
 
-    def served() -> set[str]:
+    def refresh() -> set[str]:
+        caplog.clear()
+        clock.advance(7)
+        _finish_all(s, s.tick())
         return {e.target_url for e in merges[-1]}
 
     everything = {yt.target_url, *(c.target_url for c in hls)}
-    _finish_all(s, s.tick())
-    assert served() == everything
     with caplog.at_level(logging.INFO, logger="webcam-aggregator.catalogue"):
-        clock.advance(7)
-        _finish_all(s, s.tick())  # couldn't ask: last refresh's verdict stands
-        assert served() == everything
-        assert "cxtvlive: 1 kept / 4 discovered" not in caplog.text
-        assert "cxtvlive: 4 kept / 4 discovered" in caplog.text
+        assert refresh() == everything
+        assert refresh() == everything  # couldn't ask: last refresh's verdict stands
+        # The log line and /health count what this refresh verified.
+        assert "cxtvlive: 3 kept / 4 discovered — dropped 1 (1x unreachable)" in (
+            caplog.text
+        )
         assert "serving 1 YouTube cam(s) from its last refresh" in caplog.text
+        assert s.history["cxtvlive"].last_raw_kept == 3
+        assert refresh() == everything - {yt.target_url}  # twice in a row: dropped
+        assert "couldn't ask 2 refreshes in a row; 1 YouTube cam(s)" in caplog.text
+        assert refresh() == everything  # asked again
+        assert refresh() == everything  # a fresh failure carries again
+
+
+def test_a_failed_youtube_check_never_outlasts_one_interval_through_the_guard(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    clock = _Clock()
+    cams = [_yt_cam("tomarigi", f"V{n}") for n in range(4)]
+    merges: list[list[CatalogueEntry]] = []
+    s = _scheduler(
+        [_Src("tomarigi", cams)],
+        youtube_live=_checks(_all_yt_live, dict.fromkeys, dict.fromkeys),
+        clock=clock,
+        merges=merges,
+    )
+    for served in (4, 4, 0):  # asked, carried, then dropped despite the collapse
+        with caplog.at_level(logging.WARNING, logger="webcam-aggregator.catalogue"):
+            _finish_all(s, s.tick())
+        assert len(merges[-1]) == served
+        if served:  # the carried set is no collapse
+            assert "collapsed" not in caplog.text
         clock.advance(7)
-        _finish_all(s, s.tick())  # couldn't ask twice in a row: no second carry
-        assert served() == everything - {yt.target_url}
-        assert "dropped 1 (1x unreachable)" in caplog.text
-        assert "2 refreshes in a row" in caplog.text
-    clock.advance(7)
-    _finish_all(s, s.tick())  # asked again
-    clock.advance(7)
-    _finish_all(s, s.tick())  # a fresh failure carries again
-    assert served() == everything
+    assert s.history["tomarigi"].status == "dead"
+
+
+class _CrashOnce(_Src):
+    """A source whose discover() crashes on its third refresh only."""
+
+    calls: int = 0
+
+    @override
+    def discover(self) -> list[Candidate]:
+        self.calls += 1
+        if self.calls == 3:
+            msg = "boom"
+            raise RuntimeError(msg)
+        return super().discover()
+
+
+def test_a_crash_between_failed_youtube_checks_allows_no_second_carry() -> None:
+    clock = _Clock()
+    cams = [_yt_cam("youtube-api", "AAA"), _make_candidate(source="youtube-api")]
+    merges: list[list[CatalogueEntry]] = []
+    s = _scheduler(
+        [_CrashOnce("youtube-api", cams)],
+        youtube_live=_checks(_all_yt_live, dict.fromkeys, dict.fromkeys),
+        clock=clock,
+        merges=merges,
+    )
+    for _ in range(3):  # asked, couldn't ask (carried), crashed
+        _finish_all(s, s.tick())
+        clock.advance(7)
+    _finish_all(s, s.tick())  # couldn't ask again: the second in a row
+
+    assert "https://www.youtube.com/watch?v=AAA" not in {
+        e.target_url for e in merges[-1]
+    }
 
 
 def _shared(source: str) -> Candidate:
