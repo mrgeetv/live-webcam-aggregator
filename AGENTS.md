@@ -374,6 +374,11 @@ The app is two phases, decoupled by the live catalogue (`app.LiveCatalogue`):
   (`impersonate="chrome"`): a 200 means a fingerprint gate, and `impersonate=True` on that
   source's Fetcher fixes it. A 403 through every profile means an interactive
   (Turnstile) challenge, which no client-side change gets past.
+  A bot rule can also 403 a header mix no browser sends: beachcam's CloudFront 403s a
+  Chrome User-Agent offering `zstd` without `br`, which urllib3 advertises by default
+  wherever Python can decode zstd. So the plain `Fetcher` pins `Accept-Encoding:
+  gzip, deflate`; when one host 403s the `Fetcher` but not a bare `requests.get`, A/B
+  the headers one at a time.
 - **A refresh can rate-limit itself off its own source.** A source's whole worker
   pool aims at ONE host, and the liveness phase then re-fetches the same site through
   the resolver at zero delay — the site sheds load (429/503) and every shed response
