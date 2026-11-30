@@ -649,11 +649,14 @@ class _ScriptedYoutube:
     """A YouTube source whose live checks answer, or raise, from a script."""
 
     _script: list[dict[str, str] | Exception]
+    asked: list[list[str]]
 
     def __init__(self, *script: dict[str, str] | Exception) -> None:
         self._script = list(script)
+        self.asked = []
 
-    def live_ids(self, _ids: object) -> dict[str, str]:
+    def live_ids(self, ids: list[str]) -> dict[str, str]:
+        self.asked.append(ids)
         answer = self._script.pop(0)
         if isinstance(answer, Exception):
             raise answer
@@ -661,40 +664,27 @@ class _ScriptedYoutube:
 
 
 def _live_check(
-    yt: _ScriptedYoutube | None, clock: Callable[[], float]
+    yt: _ScriptedYoutube | None,
 ) -> Callable[[list[str]], Mapping[str, str | None]]:
     source = None if yt is None else cast("YoutubeApiSource", cast("object", yt))
-    return _app._youtube_live_for(source, clock=clock)  # pyright: ignore[reportPrivateUsage]
+    return _app._youtube_live_for(source)  # pyright: ignore[reportPrivateUsage]
 
 
-def test_a_failed_youtube_check_answers_from_recent_verdicts(
+def test_a_youtube_check_asks_about_each_video_once() -> None:
+    yt = _ScriptedYoutube({"A": "Travel & Events"})
+    assert _live_check(yt)(["A", "B", "A"]) == {"A": "Travel & Events"}
+    assert yt.asked == [["A", "B"]]
+
+
+def test_a_failed_youtube_check_says_it_couldnt_ask(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
-    now = [0.0]
-    live = _live_check(
-        _ScriptedYoutube({"LIVE": "Travel & Events"}, BrokenPipeError(32, "pipe")),
-        lambda: now[0],
-    )
-    assert live(["LIVE", "ENDED"]) == {"LIVE": "Travel & Events"}
-    now[0] += 3600
+    live = _live_check(_ScriptedYoutube(BrokenPipeError(32, "Broken pipe")))
     with caplog.at_level(logging.WARNING, logger="webcam-aggregator"):
-        answer = live(["LIVE", "ENDED", "NEW"])
-    # Still live, still off air, and never asked about.
-    assert answer == {"LIVE": "Travel & Events", "NEW": None}
-    assert "youtube live_ids failed" in caplog.text
+        assert live(["A", "B", "A"]) == {"A": None, "B": None}
+    assert "youtube live_ids failed; 2 video(s) not asked about" in caplog.text
     assert "BrokenPipeError" in caplog.text
-    assert "2 of 3 answered from the last 6h, 1 unreachable" in caplog.text
 
 
-def test_a_failed_youtube_check_forgets_verdicts_over_six_hours_old() -> None:
-    now = [0.0]
-    live = _live_check(
-        _ScriptedYoutube({"LIVE": ""}, BrokenPipeError(32, "pipe")), lambda: now[0]
-    )
-    live(["LIVE", "ENDED"])
-    now[0] += 6 * 3600 + 1
-    assert live(["LIVE", "ENDED"]) == {"LIVE": None, "ENDED": None}
-
-
-def test_without_a_youtube_client_every_cam_is_unreachable() -> None:
-    assert _live_check(None, lambda: 0.0)(["A", "B"]) == {"A": None, "B": None}
+def test_without_a_youtube_client_no_video_is_asked_about() -> None:
+    assert _live_check(None)(["A", "B"]) == {"A": None, "B": None}

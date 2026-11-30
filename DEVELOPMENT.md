@@ -330,13 +330,17 @@ refused connection, DNS, the pacer's backoff, or a 429, 502, 503 or 504; it says
 nothing about the cam) and `yt-offline` (the YouTube Data API says it isn't live).
 
 A failed YouTube Data API live check (a dead connection after its one retry, or the
-day's quota gone) logs `youtube live_ids failed` at `WARNING`, saying how many cams it
-answered from their last verdict under 6 hours old; the rest drop as `unreachable`
-across every source at once, and that spike means a Data API problem, not a cam
-problem:
+day's quota gone) logs `youtube live_ids failed` at `WARNING`. Each source then serves
+the YouTube cams its last refresh held, for that one refresh, and says so at `INFO`; a
+YouTube cam it didn't hold drops as `unreachable`. A second failed check in a row
+drops them all as `unreachable`, at `WARNING`. A spike across every source at once
+means a Data API problem, not a cam problem. Without a YouTube API key no video is
+asked about, so every YouTube cam drops as `unreachable`.
 
 ```text
-youtube live_ids failed — HttpError: <HttpError 403 ...>; 5301 of 5309 answered from the last 6h, 8 unreachable
+youtube live_ids failed; 5309 video(s) not asked about — HttpError: <HttpError 403 ...>
+tomarigi: the YouTube live check couldn't ask, so serving 5075 YouTube cam(s) from its last refresh
+tomarigi: the YouTube live check couldn't ask 2 refreshes in a row; 5309 YouTube cam(s) drop as unreachable
 ```
 
 A Data API call that fails on its connection, as the pooled one does after the egress

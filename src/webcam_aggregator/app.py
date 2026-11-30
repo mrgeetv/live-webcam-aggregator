@@ -815,64 +815,32 @@ def _apply_budgets(
         )
 
 
-# How long a live check's answer about a video stands in for one that couldn't ask.
-_YT_VERDICT_KEEP_SECONDS = 6 * 3600
-
-
 def _youtube_live_for(
-    yt_source: YoutubeApiSource | None, clock: Callable[[], float] = time.time
+    yt_source: YoutubeApiSource | None,
 ) -> Callable[[Iterable[str]], Mapping[str, str | None]]:
     """Build the refreshes' YouTube live check: live video id -> category name.
 
     An id YouTube couldn't be asked about maps to None, which says nothing about the
-    cam. A check that fails answers from each video's last answer instead, while that
-    is under `_YT_VERDICT_KEEP_SECONDS` old, so one failed call doesn't empty every
-    source's YouTube cams. The refreshes call it one at a time, so its memory needs no
-    lock of its own.
+    cam (the scheduler serves its last refresh's verdict); an id it lacks is off air.
     """
-    answers: dict[str, tuple[str | None, float]] = {}  # id -> (category if live, when)
-
-    def from_memory(ids: list[str], now: float) -> dict[str, str | None]:
-        out: dict[str, str | None] = {}
-        for vid in ids:
-            known = answers.get(vid)
-            if known is None or now - known[1] > _YT_VERDICT_KEEP_SECONDS:
-                out[vid] = None
-            elif known[0] is not None:
-                out[vid] = known[0]
-        return out
 
     def youtube_live(video_ids: Iterable[str]) -> Mapping[str, str | None]:
-        ids = list(video_ids)
-        now = clock()
+        ids = list(dict.fromkeys(video_ids))  # a cam on several pages costs one ask
         if yt_source is None:
             return dict.fromkeys(ids)
         try:
-            live = yt_source.live_ids(ids)
+            return yt_source.live_ids(ids)
         except Exception as exc:  # noqa: BLE001 - see below
             # A YouTube quota/transient error must not abort the refresh.
             # No log.exception: a traceback ends in str(exc), and HttpError's str
             # prints the request URI, which carries the developer key.
-            out = from_memory(ids, now)
-            unknown = sum(v is None for v in out.values())
             log.warning(
-                "youtube live_ids failed — %s: %s; %d of %d answered from the last "
-                "%dh, %d unreachable",
+                "youtube live_ids failed; %d video(s) not asked about — %s: %s",
+                len(ids),
                 type(exc).__name__,
                 scrub(str(exc)),
-                len(ids) - unknown,
-                len(ids),
-                _YT_VERDICT_KEEP_SECONDS // 3600,
-                unknown,
             )
-            return out
-        for vid in ids:
-            answers[vid] = (live.get(vid), now)
-        for vid in [
-            v for v, (_, at) in answers.items() if now - at > _YT_VERDICT_KEEP_SECONDS
-        ]:
-            del answers[vid]
-        return live
+            return dict.fromkeys(ids)
 
     return youtube_live
 

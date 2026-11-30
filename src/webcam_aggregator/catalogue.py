@@ -70,6 +70,9 @@ class Hist:
     # No per-host/per-reason detail here: that goes to the per-refresh log lines,
     # /health carries only these counts.
     status: str = "ok"
+    # Whether the last refresh served YouTube cams its live check couldn't ask about.
+    # In memory only: a restart allows one more carry.
+    yt_carried: bool = False
     # When the last refresh finished (unix seconds) and how long it took; None until
     # the source's first refresh.
     last_refresh_at: float | None = None
@@ -259,6 +262,8 @@ class _SourceResult:
     drop_reasons: dict[str, int] = field(default_factory=dict)
     no_extractor_hosts: dict[str, int] = field(default_factory=dict)
     resolve_details: dict[str, int] = field(default_factory=dict)
+    # The `yt:` keys the live check couldn't ask about, and how many cams carry each.
+    unasked: dict[str, int] = field(default_factory=dict)
 
 
 # A verdict outlives the refresh that made it so that another source carrying the same
@@ -337,10 +342,14 @@ def _tally(
     drops: dict[str, int] = {}
     no_ext_hosts: dict[str, int] = {}
     details: dict[str, int] = {}
+    unasked: dict[str, int] = {}
     for c, reason in zip(cands, reasons, strict=True):
         if reason is None:
             kept.append(_apply_yt_category(c, live))
             continue
+        key = c.predisc_key
+        if key and key.startswith("yt:") and key[3:] in live and live[key[3:]] is None:
+            unasked[key] = unasked.get(key, 0) + 1
         # A reason may carry ":<detail>": bucket on the label, keep the detail for
         # the top-N line (that is what separates "yt-dlp is broken" from "this cam
         # is off air").
@@ -359,7 +368,46 @@ def _tally(
         drop_reasons=drops,
         no_extractor_hosts=no_ext_hosts,
         resolve_details=details,
+        unasked=unasked,
     )
+
+
+def _carry_unasked(r: _SourceResult, h: Hist) -> tuple[list[Candidate], dict[str, int]]:
+    """Return the kept cams and drops, with unasked YouTube cams carried over once.
+
+    The carried cams are the last refresh's copies of the YouTube cams this refresh's
+    live check couldn't ask about. Not being able to ask says nothing about a cam, so
+    its last verdict stands for one more interval: the same risk of a broadcast
+    ending that every interval carries.
+    """
+    if not r.unasked:
+        h.yt_carried = False
+        return r.kept, r.drop_reasons
+    if h.yt_carried:
+        log.warning(
+            "%s: the YouTube live check couldn't ask 2 refreshes in a row; "
+            "%d YouTube cam(s) drop as unreachable",
+            r.name,
+            sum(r.unasked.values()),
+        )
+        return r.kept, r.drop_reasons
+    carried = [c for c in h.kept_set if c.predisc_key in r.unasked]
+    if not carried:
+        return r.kept, r.drop_reasons
+    h.yt_carried = True
+    drops = dict(r.drop_reasons)
+    drops[UNREACHABLE] -= sum(
+        r.unasked[k] for k in {c.predisc_key for c in carried if c.predisc_key}
+    )
+    if not drops[UNREACHABLE]:
+        del drops[UNREACHABLE]
+    log.info(
+        "%s: the YouTube live check couldn't ask, so serving %d YouTube cam(s) "
+        "from its last refresh",
+        r.name,
+        len(carried),
+    )
+    return [*r.kept, *carried], drops
 
 
 def _record_refresh(
@@ -369,8 +417,9 @@ def _record_refresh(
 
     That is the new set, or the kept set while the empty-guard holds.
     """
-    name, kept, discovered, crashed = r.name, r.kept, r.discovered, r.crashed
-    warned = _log_source_outcome(name, len(kept), discovered, fetches, r.drop_reasons)
+    name, discovered, crashed = r.name, r.discovered, r.crashed
+    kept, drops = _carry_unasked(r, h)
+    warned = _log_source_outcome(name, len(kept), discovered, fetches, drops)
     _log_drop_detail(name, r.no_extractor_hosts, r.resolve_details)
     # Record the RAW result before the guard can mask it — /health alerts on this
     # (crashed, or 0 kept) even when the guard keeps serving the kept set.

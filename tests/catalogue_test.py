@@ -1850,6 +1850,57 @@ def test_a_failed_youtube_check_drops_its_cams_as_unreachable(
     assert "dropped 1 (1x unreachable)" in caplog.text
 
 
+def test_a_failed_youtube_check_serves_the_last_refresh_cams_once(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    clock = _Clock()
+    yt = _make_candidate(
+        source="cxtvlive", key="yt:AAA", target="https://www.youtube.com/watch?v=AAA"
+    )
+    hls = [
+        _make_candidate(source="cxtvlive", key=f"hls:{n}", target=f"https://cdn/{n}")
+        for n in range(3)
+    ]
+    checks = iter(
+        [_all_yt_live, dict.fromkeys, dict.fromkeys, _all_yt_live, dict.fromkeys]
+    )
+
+    def youtube_live(ids: Iterable[str]) -> Mapping[str, str | None]:
+        return next(checks)(ids)
+
+    merges: list[list[CatalogueEntry]] = []
+    s = _scheduler(
+        [_Src("cxtvlive", [yt, *hls])],
+        youtube_live=youtube_live,
+        clock=clock,
+        merges=merges,
+    )
+
+    def served() -> set[str]:
+        return {e.target_url for e in merges[-1]}
+
+    everything = {yt.target_url, *(c.target_url for c in hls)}
+    _finish_all(s, s.tick())
+    assert served() == everything
+    with caplog.at_level(logging.INFO, logger="webcam-aggregator.catalogue"):
+        clock.advance(7)
+        _finish_all(s, s.tick())  # couldn't ask: last refresh's verdict stands
+        assert served() == everything
+        assert "cxtvlive: 1 kept / 4 discovered" not in caplog.text
+        assert "cxtvlive: 4 kept / 4 discovered" in caplog.text
+        assert "serving 1 YouTube cam(s) from its last refresh" in caplog.text
+        clock.advance(7)
+        _finish_all(s, s.tick())  # couldn't ask twice in a row: no second carry
+        assert served() == everything - {yt.target_url}
+        assert "dropped 1 (1x unreachable)" in caplog.text
+        assert "2 refreshes in a row" in caplog.text
+    clock.advance(7)
+    _finish_all(s, s.tick())  # asked again
+    clock.advance(7)
+    _finish_all(s, s.tick())  # a fresh failure carries again
+    assert served() == everything
+
+
 def _shared(source: str) -> Candidate:
     return _make_candidate(
         source=source, key="hls:shared", page=f"https://{source}/a", target="yt-a"

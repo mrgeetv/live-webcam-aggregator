@@ -464,13 +464,17 @@ The app is two phases, decoupled by the live catalogue (`app.LiveCatalogue`):
   last failure: a call that fails on the connection (an `OSError`) is retried once on
   the fresh client (`YoutubeApiSource._execute`), and an API error never is, since it
   reached YouTube and a retry only spends quota. A live check that still fails (or a
-  day's quota gone) answers from each video's last answer under 6h old
-  (`app._youtube_live_for`), the risk of a broadcast ending meanwhile being the one a
-  refresh interval already carries, and a video with none drops as `unreachable`,
-  never `yt-offline`: not being able to ask says nothing about a cam, and a
+  day's quota gone) maps each video to None, never reads it as off air: a
   `yt-offline` verdict would make every such page record due within a day (all of
   tomarigi's) and drop the YouTube cams of a mixed source silently, below its
-  empty-guard. Without a client every YouTube cam is `unreachable`. Note
+  empty-guard. The scheduler then serves the source's own last copies of those cams
+  for one refresh (`catalogue._carry_unasked`; a cam it didn't hold before drops as
+  `unreachable`), the risk of a broadcast ending meanwhile being the one every
+  interval carries; a second failed check in a row drops them. The flag that counts
+  that lives in memory, so a restart allows one more carry. A memory of answers
+  across sources can't do this job: a source's checks are always more than its
+  interval apart, since the next refresh starts an interval after the last one
+  finished. Without a client no video is asked about. Note
   `videos.list` (1 unit) can succeed while `search.list` (100 units) fails, so "one
   YouTube call works" doesn't rule out quota.
 - **Every env var the docs promise must be in `docker-compose.yml`'s `environment:`
