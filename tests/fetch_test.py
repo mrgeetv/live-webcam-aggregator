@@ -1269,8 +1269,7 @@ def pinned_server(
 def test_fetcher_offers_only_the_encodings_a_plain_client_sends(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    # A browser User-Agent offering zstd without br fits no real browser, and a bot
-    # rule can 403 the mismatch (a CloudFront WAF does).
+    # A CloudFront bot rule 403s a plain client offering zstd.
     seen: list[str | None] = []
 
     class _Handler(http.server.BaseHTTPRequestHandler):
@@ -1281,6 +1280,10 @@ def test_fetcher_offers_only_the_encodings_a_plain_client_sends(
             self.end_headers()
             self.wfile.write(b"ok")
 
+        def do_POST(self) -> None:
+            self.rfile.read(int(self.headers.get("Content-Length") or 0))
+            self.do_GET()
+
         @override
         def log_message(self, format: str, *args: object) -> None: ...
 
@@ -1288,13 +1291,16 @@ def test_fetcher_offers_only_the_encodings_a_plain_client_sends(
     httpd = http.server.HTTPServer(("127.0.0.1", 0), _Handler)
     thread = threading.Thread(target=httpd.serve_forever, daemon=True)
     thread.start()
+    url = f"http://127.0.0.1:{httpd.server_address[1]}/"
     try:
         f = Fetcher(delay=0.0, retries=1)
-        assert f.get(f"http://127.0.0.1:{httpd.server_address[1]}/") == "ok"
+        assert f.get(url) == "ok"
+        f.post_with_outcome(url, {"a": "b"})
+        f.get_segment(url)
     finally:
         httpd.shutdown()
         thread.join(timeout=5)
-    assert seen == ["gzip, deflate"]
+    assert seen == ["gzip, deflate"] * 3
 
 
 def test_impersonating_fetcher_dials_the_pinned_ip(

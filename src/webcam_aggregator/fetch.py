@@ -967,8 +967,8 @@ class Fetcher:
             return
         session = requests.Session()
         session.headers["User-Agent"] = UA
-        # Not urllib3's default, which adds zstd where Python can decode it: a browser
-        # User-Agent offering zstd without br fits no browser, and bot rules 403 it.
+        # Not requests' default, which offers zstd where Python can decode it: a
+        # CloudFront bot rule 403s that from a plain client.
         session.headers["Accept-Encoding"] = "gzip, deflate"
         if not keep_cookies:
             session.cookies.set_policy(DefaultCookiePolicy(allowed_domains=[]))
