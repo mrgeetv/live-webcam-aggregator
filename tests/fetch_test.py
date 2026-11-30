@@ -1266,6 +1266,43 @@ def pinned_server(
         thread.join(timeout=5)
 
 
+def test_fetcher_offers_only_the_encodings_a_plain_client_sends(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # A CloudFront bot rule 403s a plain client offering zstd.
+    seen: list[str | None] = []
+
+    class _Handler(http.server.BaseHTTPRequestHandler):
+        def do_GET(self) -> None:
+            seen.append(self.headers.get("Accept-Encoding"))
+            self.send_response(200)
+            self.send_header("Content-Length", "2")
+            self.end_headers()
+            self.wfile.write(b"ok")
+
+        def do_POST(self) -> None:
+            self.rfile.read(int(self.headers.get("Content-Length") or 0))
+            self.do_GET()
+
+        @override
+        def log_message(self, format: str, *args: object) -> None: ...
+
+    monkeypatch.setattr("webcam_aggregator.fetch._ip_is_unsafe", lambda _ip: False)
+    httpd = http.server.HTTPServer(("127.0.0.1", 0), _Handler)
+    thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+    thread.start()
+    url = f"http://127.0.0.1:{httpd.server_address[1]}/"
+    try:
+        f = Fetcher(delay=0.0, retries=1)
+        assert f.get(url) == "ok"
+        f.post_with_outcome(url, {"a": "b"})
+        f.get_segment(url)
+    finally:
+        httpd.shutdown()
+        thread.join(timeout=5)
+    assert seen == ["gzip, deflate"] * 3
+
+
 def test_impersonating_fetcher_dials_the_pinned_ip(
     pinned_server: tuple[int, list[dict[str, str]]],
 ) -> None:
