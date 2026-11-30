@@ -151,9 +151,8 @@ class PageCache:
     shrunk_streak: int
     # The last read of the records failed: write none until one succeeds.
     _blind: bool
-    # Across refreshes: whether each recent fresh fetch was refused (early stop), and
-    # whether each recent telling answer (a page that has or had cams) showed cams.
-    recent_refused: deque[bool]
+    # Across refreshes: fresh fetches refused in a row, and whether each recent telling
+    # answer (a page that has or had cams) showed cams.
     refused_streak: int
     recent_telling: deque[bool]
     last_serving: bool
@@ -176,7 +175,6 @@ class PageCache:
         self.rng = rng
         self._reused = {}
         self._unsaved = 0
-        self.recent_refused = deque(maxlen=_EARLY_STOP_WINDOW)
         self.refused_streak = 0
         self.shrunk_streak = 0
         self._blind = False
@@ -484,8 +482,9 @@ _GONE = frozenset({"http-404", "http-410"})
 # serving (a page with no record yet waits `_NO_RECORD_WAIT` instead of a max age).
 _MAX_FAILURES = 3
 _NO_RECORD_WAIT = 86400
-# Early stop: more than this share of the latest this-many fresh fetches, across
-# refreshes, refused by the page's own host stops the fetching.
+# Early stop: more than this share of a crawl's latest this-many fresh fetches refused
+# by the page's own host stops its fetching. Per crawl, so a refresh after a blocked
+# one judges the site on what it answers now.
 _EARLY_STOP_WINDOW = 20
 _EARLY_STOP_SHARE = 0.8
 # This many fresh fetches refused in a row, across refreshes, WARN even short of an
@@ -531,6 +530,8 @@ class _Crawl:
     skipped: int
     # This refresh's block-shaped answers to the pages' own fetches, by outcome.
     _refusals: dict[str, int]
+    # Whether each of this crawl's latest fresh fetches was refused (early stop).
+    _recent_refused: deque[bool]
     # Pages new or due this refresh, budget aside.
     wanted: int
 
@@ -556,6 +557,7 @@ class _Crawl:
         self.fetched = 0
         self.skipped = 0
         self._refusals = {}
+        self._recent_refused = deque(maxlen=_EARLY_STOP_WINDOW)
         self.wanted = 0
         self._read_index(complete=complete)
 
@@ -671,19 +673,15 @@ class _Crawl:
         failed = not s.outcomes or any(
             o != OK and (i == 0 or o not in _GONE) for i, o in enumerate(s.outcomes)
         )
-        refused = self._cache.recent_refused
+        refused = self._recent_refused
         refused.append(own in _BLOCK_SHAPED)
         if own in _BLOCK_SHAPED:
             self._refusals[own] = self._refusals.get(own, 0) + 1
         self._cache.refused_streak = (
             self._cache.refused_streak + 1 if own in _BLOCK_SHAPED else 0
         )
-        # Only a refusal stops: the window spans refreshes, and an answer must never
-        # stop a refresh on what the site did last time.
-        if (
-            own in _BLOCK_SHAPED
-            and len(refused) == refused.maxlen
-            and sum(refused) > _EARLY_STOP_SHARE * len(refused)
+        if len(refused) == refused.maxlen and sum(refused) > _EARLY_STOP_SHARE * len(
+            refused
         ):
             stop.set()
         if own in _GONE:
@@ -744,7 +742,7 @@ class _Crawl:
                 name,
                 doubted,
             )
-        refused = self._cache.recent_refused
+        refused = self._recent_refused
         if self.skipped:
             log.warning(
                 "%s: stopped fetching after %d pages, most of the last %d refused "

@@ -210,9 +210,9 @@ The app is two phases, decoupled by the live catalogue (`app.LiveCatalogue`):
   (a probe-side outage, WARNed); a page whose cams are
   all `yt-offline` is due within a day, since it may now embed a new broadcast. Only a
   real answer evicts: a fetch that got none (`fetch.NO_ANSWER`) is `unreachable`.
-  Early stop, and a WARNING on 5 refusals in a row, count the page's own fetch over the
-  last 20, across refreshes, and only a refused fetch can stop a refresh, so one after
-  a blocked refresh fetches on while the site answers. An index with any failed fetch adds pages but drops none,
+  Early stop counts the page's own fetch over the crawl's last 20, so a refresh after
+  a blocked one judges the site on what it answers now; a WARNING on 5 refusals in a
+  row counts across refreshes, since a small site never fetches 20. An index with any failed fetch adds pages but drops none,
   and one under half its last size drops nothing until it stays that small a second
   refresh. A failed store read crawls as if there were no records and writes none.
   Sources off the base stay uncached: the API-fed ones (explore,
