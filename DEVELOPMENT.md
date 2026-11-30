@@ -327,8 +327,28 @@ CDN token typically answers 200 with a well-formed HLS document listing no segme
 so content is checked, not the header; a variant that fails to fetch counts as dead
 only on a 404, 410 or 500), `unreachable` (a fetch got no answer: a timeout, a
 refused connection, DNS, the pacer's backoff, or a 429, 502, 503 or 504; it says
-nothing about the cam) and `yt-offline` (the YouTube Data API says it isn't live — a spike across every
-source at once means a Data API problem, not a cam problem).
+nothing about the cam) and `yt-offline` (the YouTube Data API says it isn't live).
+
+A failed YouTube Data API live check (a dead connection after its one retry, or the
+day's quota gone) logs `youtube live_ids failed` at `WARNING`. Its YouTube cams count
+as `unreachable` on the source's line and in `/health`, so the failure shows at once,
+but each source keeps serving the YouTube cams its last refresh held, for that one
+refresh, and says so at `INFO`. A second failed check in a row stops serving them, at
+`WARNING`. A spike across every source at once means a Data API problem, not a cam
+problem. If the YouTube client can't be built at startup, no video is asked about and
+every YouTube cam drops as `unreachable`.
+
+```text
+youtube live_ids failed; 5309 video(s) not asked about — HttpError: <HttpError 403 ...>
+tomarigi: 0 kept / 5309 discovered — dropped 5309 (5309x unreachable)
+tomarigi: the YouTube live check couldn't ask, so serving 5075 YouTube cam(s) from its last refresh
+tomarigi: the YouTube live check couldn't ask 2 refreshes in a row; 5309 YouTube cam(s) drop as unreachable
+```
+
+A Data API call that fails on its connection, as the pooled one does after the egress
+changes, is retried once on a fresh client and says so at `INFO`
+(`youtube: retrying on a fresh client after BrokenPipeError`); an API error is never
+retried.
 
 At `DEBUG` you additionally get per-request access logging (minus `/health`) and the
 per-cam detail behind those counts: the specific target URLs with no extractor, each

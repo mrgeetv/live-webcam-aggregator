@@ -357,7 +357,8 @@ The app is two phases, decoupled by the live catalogue (`app.LiveCatalogue`):
 **Hard-won lessons (don't relearn these):**
 
 - **Anything that changes the egress IP (a VPN, a new host, a proxy) can get a scraper
-  blocked**, and the block does not look like an error. Two properties make it easy to
+  blocked** (and kills the Data API's pooled connection: see the wedged-connection
+  lesson below), and the block does not look like an error. Two properties make it easy to
   miss, which is why the per-source fetch/liveness aggregation above exists: a **total
   block produces very few requests** (a source that can't read its index never reaches
   its cam pages — skyline manages a dozen fetches), so anything ranking failures globally
@@ -457,7 +458,27 @@ The app is two phases, decoupled by the live catalogue (`app.LiveCatalogue`):
   does NOT fix this: googleapiclient retries via `http.request()`, which pulls the same
   wedged connection back out of that dict. The Http object has to be **replaced** —
   hence `YoutubeApiSource` taking a client **factory** and calling `_drop_client()` on
-  any failure (`build()` with `static_discovery=True` costs ~5 ms and no network). Note
+  any failure (`build()` with `static_discovery=True` costs ~5 ms and no network). An
+  idle pooled connection also dies whenever the egress changes (a VPN connecting) or a
+  NAT forgets it, so the first call after one fails even on a client rebuilt since the
+  last failure: a call that fails on the connection (an `OSError`) is retried once on
+  the fresh client (`YoutubeApiSource._execute`), and an API error never is, since it
+  reached YouTube and a retry only spends quota. A live check that still fails (or a
+  day's quota gone) maps each video to None, never reads it as off air: a
+  `yt-offline` verdict would make every such page record due within a day (all of
+  tomarigi's) and drop the YouTube cams of a mixed source silently, below its
+  empty-guard. The scheduler then serves the source's own last copies of those cams
+  for one refresh (`catalogue._carry_unasked`; a cam it didn't hold before drops as
+  `unreachable`), the risk of a broadcast ending meanwhile being the one every
+  interval carries. Like the guard's, the carry is served but not counted: the log
+  line, `status` and /health count what the refresh verified, so a failed check
+  shows at once. A second failed check in a row drops them from the kept set too, so
+  the guard can't serve them a third interval, and a crash between two failed checks
+  doesn't reset the count. The count lives in memory, so a restart allows one more
+  carry. A memory of answers
+  across sources can't do this job: a source's checks are always more than its
+  interval apart, since the next refresh starts an interval after the last one
+  finished. Without a client no video is asked about. Note
   `videos.list` (1 unit) can succeed while `search.list` (100 units) fails, so "one
   YouTube call works" doesn't rule out quota.
 - **Every env var the docs promise must be in `docker-compose.yml`'s `environment:`

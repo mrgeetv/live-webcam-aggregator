@@ -8,7 +8,7 @@ import signal
 import subprocess
 import sys
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, NoReturn, override
+from typing import TYPE_CHECKING, Any, NoReturn, cast, override
 
 import googleapiclient.discovery
 import pytest
@@ -32,7 +32,9 @@ from webcam_aggregator.sources.base import HtmlScraperSource
 from webcam_aggregator.store import Store
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Iterator
+    from collections.abc import Callable, Iterator, Mapping
+
+    from webcam_aggregator.sources.youtube_api import YoutubeApiSource
 
 # ---------------------------------------------------------------------------
 # origin_of helper — must return the scheme+host with trailing slash
@@ -641,3 +643,48 @@ def test_log_to_file_keeps_a_line_utf8_cant_encode(
     )
     handler.flush()
     assert "title Cam \\ud800 from a feed" in path.read_text()
+
+
+class _ScriptedYoutube:
+    """A YouTube source whose live checks answer, or raise, from a script."""
+
+    _script: list[dict[str, str] | Exception]
+    asked: list[list[str]]
+
+    def __init__(self, *script: dict[str, str] | Exception) -> None:
+        self._script = list(script)
+        self.asked = []
+
+    def live_ids(self, ids: list[str]) -> dict[str, str]:
+        self.asked.append(ids)
+        answer = self._script.pop(0)
+        if isinstance(answer, Exception):
+            raise answer
+        return answer
+
+
+def _live_check(
+    yt: _ScriptedYoutube | None,
+) -> Callable[[list[str]], Mapping[str, str | None]]:
+    source = None if yt is None else cast("YoutubeApiSource", cast("object", yt))
+    return _app._youtube_live_for(source)  # pyright: ignore[reportPrivateUsage]
+
+
+def test_a_youtube_check_asks_about_each_video_once() -> None:
+    yt = _ScriptedYoutube({"A": "Travel & Events"})
+    assert _live_check(yt)(["A", "B", "A"]) == {"A": "Travel & Events"}
+    assert yt.asked == [["A", "B"]]
+
+
+def test_a_failed_youtube_check_says_it_couldnt_ask(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    live = _live_check(_ScriptedYoutube(BrokenPipeError(32, "Broken pipe")))
+    with caplog.at_level(logging.WARNING, logger="webcam-aggregator"):
+        assert live(["A", "B", "A"]) == {"A": None, "B": None}
+    assert "youtube live_ids failed; 2 video(s) not asked about" in caplog.text
+    assert "BrokenPipeError" in caplog.text
+
+
+def test_without_a_youtube_client_no_video_is_asked_about() -> None:
+    assert _live_check(None)(["A", "B"]) == {"A": None, "B": None}

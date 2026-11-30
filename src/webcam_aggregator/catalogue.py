@@ -19,6 +19,7 @@ from webcam_aggregator.models import (
     DEAD_MANIFEST,
     NO_EXTRACTOR,
     RESOLVE_FAILED,
+    UNREACHABLE,
     YT_OFFLINE,
     Candidate,
     CatalogueEntry,
@@ -69,6 +70,9 @@ class Hist:
     # No per-host/per-reason detail here: that goes to the per-refresh log lines,
     # /health carries only these counts.
     status: str = "ok"
+    # Refreshes in a row whose YouTube live check couldn't ask about some cams. In
+    # memory only: a restart allows one more carry.
+    yt_unasked_streak: int = 0
     # When the last refresh finished (unix seconds) and how long it took; None until
     # the source's first refresh.
     last_refresh_at: float | None = None
@@ -100,7 +104,7 @@ def _to_entry(c: Candidate, cam_id: str) -> CatalogueEntry:
     )
 
 
-def _apply_yt_category(c: Candidate, live: Mapping[str, str]) -> Candidate:
+def _apply_yt_category(c: Candidate, live: Mapping[str, str | None]) -> Candidate:
     # YouTube-source cams carry no category until here; fill it from the live lookup.
     # Scoped to youtube-api so a worldcams/cxtvlive yt-embed keeps its scraped
     # category; cross-source dedup priority resolves the rest.
@@ -258,6 +262,8 @@ class _SourceResult:
     drop_reasons: dict[str, int] = field(default_factory=dict)
     no_extractor_hosts: dict[str, int] = field(default_factory=dict)
     resolve_details: dict[str, int] = field(default_factory=dict)
+    # The `yt:` keys the live check couldn't ask about, and how many cams carry each.
+    unasked: dict[str, int] = field(default_factory=dict)
 
 
 # A verdict outlives the refresh that made it so that another source carrying the same
@@ -290,10 +296,17 @@ class VerdictTable:
         self._verdicts = {}
         self._lock = threading.Lock()
 
-    def drop_reason(self, c: Candidate, live: Mapping[str, str]) -> str | None:
-        """Return why `c` is dropped, or None to keep it (`live`: the live yt ids)."""
+    def drop_reason(self, c: Candidate, live: Mapping[str, str | None]) -> str | None:
+        """Return why `c` is dropped, or None to keep it.
+
+        `live` maps each live YouTube id to its category, and an id YouTube couldn't
+        be asked about to None; an id it lacks is off air.
+        """
         if c.predisc_key and c.predisc_key.startswith("yt:"):
-            return None if c.predisc_key[3:] in live else YT_OFFLINE
+            vid = c.predisc_key[3:]
+            if vid not in live:
+                return YT_OFFLINE
+            return UNREACHABLE if live[vid] is None else None
         # Key on target_url, NOT predisc_key: the probe fetches target_url and its
         # verdict is a property of that exact URL. predisc_key is a lossy MERGE
         # identity (it strips auth tokens, and feratel:<id> collapses every URL shape
@@ -322,17 +335,21 @@ def _tally(
     name: str,
     cands: list[Candidate],
     reasons: list[str | None],
-    live: Mapping[str, str],
+    live: Mapping[str, str | None],
 ) -> _SourceResult:
     """Sort a source's candidates into kept ones and counted drops."""
     kept: list[Candidate] = []
     drops: dict[str, int] = {}
     no_ext_hosts: dict[str, int] = {}
     details: dict[str, int] = {}
+    unasked: dict[str, int] = {}
     for c, reason in zip(cands, reasons, strict=True):
         if reason is None:
             kept.append(_apply_yt_category(c, live))
             continue
+        key = c.predisc_key
+        if key and key.startswith("yt:") and key[3:] in live and live[key[3:]] is None:
+            unasked[key] = unasked.get(key, 0) + 1
         # A reason may carry ":<detail>": bucket on the label, keep the detail for
         # the top-N line (that is what separates "yt-dlp is broken" from "this cam
         # is off air").
@@ -351,7 +368,44 @@ def _tally(
         drop_reasons=drops,
         no_extractor_hosts=no_ext_hosts,
         resolve_details=details,
+        unasked=unasked,
     )
+
+
+def _carry_unasked(r: _SourceResult, h: Hist) -> list[Candidate]:
+    """Return the cams to serve: the kept ones, plus unasked YouTube cams carried once.
+
+    The carried cams are the last refresh's copies of the YouTube cams this refresh's
+    live check couldn't ask about. Not being able to ask says nothing about a cam, so
+    its last verdict stands for one more interval: the same risk of a broadcast
+    ending that every interval carries. A second failure in a row drops them, from
+    the kept set too, so the empty-guard can't serve them a third interval.
+    """
+    if r.crashed:
+        return r.kept
+    if not r.unasked:
+        h.yt_unasked_streak = 0
+        return r.kept
+    h.yt_unasked_streak += 1
+    if h.yt_unasked_streak > 1:
+        h.kept_set = [c for c in h.kept_set if c.predisc_key not in r.unasked]
+        log.warning(
+            "%s: the YouTube live check couldn't ask %d refreshes in a row; "
+            "%d YouTube cam(s) drop as unreachable",
+            r.name,
+            h.yt_unasked_streak,
+            sum(r.unasked.values()),
+        )
+        return r.kept
+    carried = [c for c in h.kept_set if c.predisc_key in r.unasked]
+    if carried:
+        log.info(
+            "%s: the YouTube live check couldn't ask, so serving %d YouTube cam(s) "
+            "from its last refresh",
+            r.name,
+            len(carried),
+        )
+    return [*r.kept, *carried]
 
 
 def _record_refresh(
@@ -359,9 +413,11 @@ def _record_refresh(
 ) -> list[Candidate]:
     """Log a source's refresh, update its history, and return the candidates to serve.
 
-    That is the new set, or the kept set while the empty-guard holds.
+    That is the new set (with any carried YouTube cams), or the kept set while the
+    empty-guard holds. The log line, status and /health count the RAW result.
     """
     name, kept, discovered, crashed = r.name, r.kept, r.discovered, r.crashed
+    served = _carry_unasked(r, h)
     warned = _log_source_outcome(name, len(kept), discovered, fetches, r.drop_reasons)
     _log_drop_detail(name, r.no_extractor_hosts, r.resolve_details)
     # Record the RAW result before the guard can mask it — /health alerts on this
@@ -397,7 +453,7 @@ def _record_refresh(
     collapsed = (
         h.last_count is not None
         and h.last_count > 0
-        and len(kept) < h.last_count * (1 - DROP_THRESHOLD)
+        and len(served) < h.last_count * (1 - DROP_THRESHOLD)
     )
     if collapsed:
         h.shrink_streak += 1
@@ -405,16 +461,16 @@ def _record_refresh(
             log.warning(
                 "%s collapsed to %d (< %.0f%% of last %d); keeping previous %d",
                 name,
-                len(kept),
+                len(served),
                 DROP_THRESHOLD * 100,
                 h.last_count,
                 len(h.kept_set),
             )
             return h.kept_set  # guard: reuse this source's kept set
     h.shrink_streak = 0
-    h.last_count = len(kept)
-    h.kept_set = kept
-    return kept
+    h.last_count = len(served)
+    h.kept_set = served
+    return served
 
 
 # The liveness verdicts that evict the page record a cam came from.
@@ -424,7 +480,7 @@ _STALE_RECORD = frozenset({DEAD_MANIFEST, RESOLVE_FAILED})
 def _refresh(
     src: Source,
     verdicts: VerdictTable,
-    youtube_live: Callable[[Iterable[str]], Mapping[str, str]],
+    youtube_live: Callable[[Iterable[str]], Mapping[str, str | None]],
     yt_lock: threading.Lock,
 ) -> _SourceResult:
     """Discover one source's cams and liveness-check them.
@@ -445,7 +501,7 @@ def _refresh(
         ]
         # youtube_live hits the Data API through a shared client — serialise it.
         with yt_lock:
-            live: Mapping[str, str] = youtube_live(yt_ids) if yt_ids else {}
+            live = youtube_live(yt_ids) if yt_ids else {}
         reasons = thread_map(lambda c: verdicts.drop_reason(c, live), cands)
         if isinstance(src, HtmlScraperSource):
             # A reused page record whose cam fails liveness may only have gone stale
@@ -504,7 +560,7 @@ class Scheduler:
     history: dict[str, Hist]
     intervals: dict[str, float]
     _sources: list[Source]
-    _youtube_live: Callable[[Iterable[str]], Mapping[str, str]]
+    _youtube_live: Callable[[Iterable[str]], Mapping[str, str | None]]
     _on_merge: Callable[[list[CatalogueEntry]], None]
     _exclude: frozenset[str]
     _max: int
@@ -525,7 +581,7 @@ class Scheduler:
         intervals: Mapping[str, float],
         *,
         drop_reason_for: Callable[[Candidate], str | None],
-        youtube_live: Callable[[Iterable[str]], Mapping[str, str]],
+        youtube_live: Callable[[Iterable[str]], Mapping[str, str | None]],
         on_merge: Callable[[list[CatalogueEntry]], None],
         store: Store,
         exclude_categories: frozenset[str] = _NO_EXCLUDE,

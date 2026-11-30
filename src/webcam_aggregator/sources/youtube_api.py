@@ -46,7 +46,9 @@ class YoutubeApiSource:
     fails instantly (no round trip) for as long as the client lives, which across a
     long-lived process means refresh after refresh. `num_retries` does not help:
     googleapiclient retries through that same pooled connection. Replacing the client
-    replaces the Http object, and with it the pool.
+    replaces the Http object, and with it the pool. An idle pooled connection dies
+    whenever the egress changes or a NAT forgets it, so a call that fails on the
+    connection (an `OSError`) is retried once on the fresh client.
     """
 
     name: str = "youtube-api"
@@ -73,7 +75,8 @@ class YoutubeApiSource:
         # its pool lane, and live_ids() (videos.list) invoked from EVERY other source's
         # liveness phase. Without serialising, two threads share one TLS socket and it
         # corrupts (SSLError RECORD_LAYER_FAILURE / a None read). This lock guards each
-        # round-trip — held only around .execute(), never across discover()'s yields.
+        # call in `_execute`, its retry and client rebuild included, never across
+        # discover()'s yields.
         self._lock = threading.Lock()
 
     @property
@@ -85,6 +88,29 @@ class YoutubeApiSource:
     def _drop_client(self) -> None:
         """Discard the client so the next call builds a fresh connection pool."""
         self._c = None
+
+    def _execute(self, request: Callable[[YouTubeResource], Any]) -> Any:  # noqa: ANN401
+        """Run one API call on the client, dropping the client if it fails.
+
+        A connection failure is retried once on a fresh client; an API error reached
+        YouTube, so a retry would only spend quota on the same answer.
+        """
+        with self._lock:
+            try:
+                return request(self._client).execute()
+            except OSError as exc:
+                self._drop_client()
+                log.info(
+                    "youtube: retrying on a fresh client after %s", type(exc).__name__
+                )
+            except Exception:
+                self._drop_client()
+                raise
+            try:
+                return request(self._client).execute()
+            except Exception:
+                self._drop_client()
+                raise
 
     def discover(self) -> Iterator[Candidate]:
         """Yield live videos from `search.list`, paging back with `publishedBefore`."""
@@ -106,8 +132,7 @@ class YoutubeApiSource:
             if published_before:
                 params["publishedBefore"] = published_before
             try:
-                with self._lock:
-                    resp = self._client.search().list(**params).execute()
+                resp = self._execute(lambda c, p=params: c.search().list(**p))
             # Any failure (an HttpError, a wedged socket's BrokenPipeError) ends this
             # search with what it has; it must never abort the refresh.
             except Exception as exc:  # noqa: BLE001
@@ -130,9 +155,6 @@ class YoutubeApiSource:
                     scrub(str(exc)),
                     hint,
                 )
-                # The connection may be wedged (see the class docstring) — bin the
-                # client so the next refresh starts from a clean pool.
-                self._drop_client()
                 return
             items = resp.get("items", [])
             if not items:
@@ -166,18 +188,12 @@ class YoutubeApiSource:
         live: dict[str, str] = {}
         for i in range(0, len(ids), 50):
             chunk = ids[i : i + 50]
-            try:
-                with self._lock:
-                    resp = (
-                        self._client.videos()
-                        .list(part="snippet,liveStreamingDetails", id=",".join(chunk))
-                        .execute()
-                    )
-            except Exception:
-                # Same wedged-connection risk as discover(). Bin the client, then let
-                # the caller handle the failure as before (YT cams treated as offline).
-                self._drop_client()
-                raise
+            joined = ",".join(chunk)
+            resp = self._execute(
+                lambda c, joined=joined: c.videos().list(
+                    part="snippet,liveStreamingDetails", id=joined
+                )
+            )
             for it in resp.get("items", []):
                 vid = it.get("id")
                 snip = it.get("snippet", {})

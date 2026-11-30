@@ -192,46 +192,84 @@ def test_live_ids_filters_offair() -> None:
 # ---------------------------------------------------------------------------
 
 
-def test_discover_drops_the_client_after_a_failure() -> None:
+def _failing_first(
+    error: Exception, *, then: _FakeClient, failures: int = 1
+) -> tuple[Callable[[], _FakeClient], list[_FakeClient]]:
+    """Build a factory whose first `failures` clients raise `error` on every call."""
     built: list[_FakeClient] = []
 
     def factory() -> _FakeClient:
-        # first client always fails, replacement works
         c = (
-            _FakeClient(search=[BrokenPipeError(32, "Broken pipe")])
-            if not built
-            else _FakeClient(search=[{"items": [_item("aaaaaaaaaaa")]}])
+            _FakeClient(search=[error], videos=[error])
+            if len(built) < failures
+            else then
         )
         built.append(c)
         return c
 
-    src = _source(factory, query="cam")
-    assert list(src.discover()) == []  # wedged
-    assert len(built) == 1
-    # The next cycle must NOT reuse the wedged client.
-    cands = list(src.discover())
-    assert len(built) == 2
+    return factory, built
+
+
+_BROKEN_PIPE = BrokenPipeError(32, "Broken pipe")
+
+
+def test_discover_retries_a_broken_pipe_on_a_fresh_client(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    factory, built = _failing_first(
+        _BROKEN_PIPE, then=_FakeClient(search=[{"items": [_item("aaaaaaaaaaa")]}])
+    )
+    with caplog.at_level(logging.INFO, logger="webcam-aggregator.sources.youtube"):
+        cands = list(_source(factory, query="cam").discover())
     assert [c.predisc_key for c in cands] == ["yt:aaaaaaaaaaa"]
+    assert len(built) == 2
+    assert "retrying on a fresh client after BrokenPipeError" in caplog.text
 
 
-def test_live_ids_drops_the_client_and_reraises() -> None:
-    built: list[_FakeClient] = []
+def test_live_ids_retries_a_broken_pipe_on_a_fresh_client() -> None:
+    factory, built = _failing_first(
+        _BROKEN_PIPE, then=_FakeClient(videos=[{"items": []}])
+    )
+    assert _source(factory, query="cam").live_ids(["a"]) == {}
+    assert len(built) == 2
 
-    def factory() -> _FakeClient:
-        c = (
-            _FakeClient(videos=[BrokenPipeError(32, "Broken pipe")])
-            if not built
-            else _FakeClient(videos=[{"items": []}])
-        )
-        built.append(c)
-        return c
 
+def test_a_second_broken_pipe_fails_and_the_next_call_starts_afresh() -> None:
+    factory, built = _failing_first(
+        _BROKEN_PIPE, then=_FakeClient(videos=[{"items": []}]), failures=2
+    )
     src = _source(factory, query="cam")
     with pytest.raises(BrokenPipeError):
-        src.live_ids(["a"])  # caller still sees the error, as before
+        src.live_ids(["a"])
+    assert len(built) == 2  # one retry, not a loop
+    assert src.live_ids(["a"]) == {}  # the wedged client was not kept
+    assert len(built) == 3
+
+
+@pytest.mark.parametrize("call", ["discover", "live_ids"])
+def test_an_api_error_is_not_retried(call: str) -> None:
+    # It reached YouTube, so a retry would only spend quota on the same answer.
+    factory, built = _failing_first(
+        _DeniedError(), then=_FakeClient(search=[{"items": []}], videos=[{"items": []}])
+    )
+    src = _source(factory, query="cam")
+    if call == "discover":
+        assert list(src.discover()) == []
+    else:
+        with pytest.raises(_DeniedError):
+            src.live_ids(["a"])
     assert len(built) == 1
-    assert src.live_ids(["a"]) == {}  # recovered on a fresh client
+    src.live_ids(["a"])  # the failed client was still dropped
     assert len(built) == 2
+
+
+def test_live_ids_asks_in_chunks_of_fifty() -> None:
+    client = _FakeClient(videos=[{"items": []}])
+    ids = [f"vid{n:08d}" for n in range(120)]
+    _source(lambda: client, query="cam").live_ids(ids)
+    sent = [str(call["id"]).split(",") for call in client.videos().calls]
+    assert [len(chunk) for chunk in sent] == [50, 50, 20]
+    assert [i for chunk in sent for i in chunk] == ids
 
 
 def test_client_is_built_lazily_and_reused_while_healthy() -> None:
