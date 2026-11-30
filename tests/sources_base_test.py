@@ -1113,6 +1113,65 @@ def test_a_refresh_stops_fetching_when_most_fetches_are_refused(
     assert f"last 20 refused ({len(site.fetched)}x http-403; blocked?)" in (caplog.text)
 
 
+def _blocked_once(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> tuple[_Site, _StubSource]:
+    """Crawl a 100-page site once, then once more while it refuses every fetch."""
+    monkeypatch.setattr(
+        page_cache, "thread_imap", partial(fetch_mod.thread_imap, workers=1)
+    )
+    db, clock, site = tmp_path / "s.db", _Clock(), _Site(_pages(100))
+    src = _cached(site, list(site.bodies), db, clock)
+    _refresh(src)
+    clock.now += 8 * _DAY
+    site.outcomes = dict.fromkeys(site.bodies, "http-403")
+    _refresh(src)  # blocked: stops early
+    site.fetched.clear()
+    return site, src
+
+
+@pytest.mark.parametrize("blip", [None, "https://s/1"])
+def test_a_refresh_after_a_blocked_one_judges_the_site_afresh(
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+    monkeypatch: pytest.MonkeyPatch,
+    blip: str | None,
+) -> None:
+    site, src = _blocked_once(tmp_path, monkeypatch)
+    site.outcomes = {blip: "timeout"} if blip else {}
+    caplog.clear()
+
+    _refresh(src)
+
+    assert len(site.fetched) == 100
+    assert "stopped fetching" not in caplog.text
+
+
+def test_a_site_still_blocked_stops_early_again(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    site, src = _blocked_once(tmp_path, monkeypatch)
+
+    _refresh(src)
+
+    assert len(site.fetched) < 30
+
+
+def test_a_few_refusals_never_stop_a_refresh(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(
+        page_cache, "thread_imap", partial(fetch_mod.thread_imap, workers=1)
+    )
+    site = _Site(_pages(100))
+    site.outcomes = {u: "http-403" for i, u in enumerate(site.bodies) if i % 5 == 0}
+
+    _refresh(_cached(site, list(site.bodies), tmp_path / "s.db", _Clock()))
+
+    assert len(site.fetched) == 100
+    assert "stopped fetching" not in caplog.text
+
+
 def test_gone_pages_never_stop_a_refresh(
     tmp_path: Path, caplog: pytest.LogCaptureFixture
 ) -> None:
