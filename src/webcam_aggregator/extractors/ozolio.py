@@ -15,7 +15,8 @@ if TYPE_CHECKING:
 # Ozolio cams live behind relay.ozolio.com's two-call session API (the same exchange
 # the /explore page's player makes):
 #   1. ses.api?cmd=init&oid=CID_<id>&…&document=<explore iframe URL>
-#        -> {"session": {"id": "SID_…"}}
+#        -> {"session": {"id": "SID_…"},
+#            "outputs": [{"media": "LIVE"|"ROLL", "formats": "MJPEG;IMAGE;M3U8;"}]}
 #      The `document` query param is the gate: without it the relay answers 403.
 #      (Referer/Origin headers are NOT required, so the plain resolver fetch works.)
 #   2. ses.api?cmd=open&oid=<SID>&output=1&format=M3U8&profile=AUTO
@@ -23,7 +24,9 @@ if TYPE_CHECKING:
 #
 # `media` separates a real camera ("LIVE", an /hls-live/ source) from a canned
 # media-library loop ("ROLL", an /hls-roll/ mp4) some entries play instead; a loop is
-# not a webcam, so it is rejected rather than served.
+# not a webcam, so it is rejected rather than served. Init already says both that and
+# whether the cam offers HLS at all (some serve only stills or MJPEG, and an open for
+# M3U8 then answers 404), so a cam that can't play is rejected before the open.
 #
 # The relay host in `source` is load-balanced per open call, and the Wowza chunklist
 # session is minted for whoever fetches the manifest — a stale session's segments 403.
@@ -76,6 +79,15 @@ class OzolioResolver:
         if not isinstance(sid, str) or not _SID.fullmatch(sid):
             msg = "ozolio: no relay session (offline?)"
             raise ValueError(msg)
+        outputs = init.get("outputs")
+        first = outputs[0] if isinstance(outputs, list) and outputs else None
+        if isinstance(first, dict):
+            if first.get("media") != "LIVE":
+                msg = "ozolio: canned loop, not a live camera"
+                raise ValueError(msg)
+            if "M3U8" not in str(first.get("formats", "")).split(";"):
+                msg = "ozolio: no HLS, only stills or MJPEG"
+                raise ValueError(msg)
         opened = self._api(
             f"{_RELAY}/ses.api?cmd=open&oid={sid}&output=1&format=M3U8&profile=AUTO"
         )

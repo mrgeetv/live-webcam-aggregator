@@ -11,7 +11,9 @@ from webcam_aggregator.models import Candidate
 from webcam_aggregator.sources.base import (
     HtmlScraperSource,
     decode_entities,
+    newest,
     predisc_key,
+    sitemap_lastmods,
 )
 
 if TYPE_CHECKING:
@@ -39,7 +41,6 @@ _SKIP = (
     "cctv",
     "software",
 )
-_LOC = re.compile(r"<loc>([^<]+)</loc>")
 # Each cam page embeds its player in an iframe on camsecure.co/.uk (`httpswebcam/…`);
 # that player page is a video.js with a direct `/HLS/<name>.m3u8` (open CDN — segments
 # need no token/Referer; the player PAGE serves a decoy without `Referer:
@@ -107,19 +108,20 @@ class CamSecureSource(HtmlScraperSource[str]):
     """
 
     name: str = "camsecure"
+    interval_hours: float = 6
 
     @override
-    def _page_urls(self) -> list[str]:
-        sm = self._fetch.get(_SITEMAP) or ""
-        return sorted(
-            {
-                loc.replace(" ", "%20")
-                for loc in _LOC.findall(sm)
-                if on_host(loc, "camsecure.co.uk")
+    def _page_urls(self) -> dict[str, int | None]:
+        pages: dict[str, int | None] = {}
+        for loc, lastmod in sitemap_lastmods(self._fetch.get(_SITEMAP) or "").items():
+            if (
+                on_host(loc, "camsecure.co.uk")
                 and urlsplit(loc).path.strip("/")  # not the homepage
                 and not any(s in loc.lower() for s in _SKIP)
-            }
-        )
+            ):
+                url = loc.replace(" ", "%20")
+                pages[url] = newest(pages.get(url), lastmod)
+        return dict(sorted(pages.items()))
 
     @override
     def _page_meta(self, html: str, url: str) -> tuple[str | None, str]:

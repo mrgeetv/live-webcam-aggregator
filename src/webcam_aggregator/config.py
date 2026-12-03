@@ -3,8 +3,9 @@
 from __future__ import annotations
 
 import logging
+import math
 import os
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from urllib.parse import urlsplit
 
 from webcam_aggregator.categories import unknown_categories
@@ -18,9 +19,10 @@ _DEFAULT_SEARCH_QUERY = (
 log = logging.getLogger("webcam-aggregator.config")
 _VALID_LOG_LEVELS = {"DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"}
 
-# v1 env vars that v2 ignores — warn so migrators aren't caught out by silent no-ops.
+# Env vars that no longer do anything, and the one to use instead (None: gone).
 _LEGACY_VARS: dict[str, str | None] = {
-    "UPDATE_INTERVAL_HOURS": "CATALOGUE_INTERVAL_HOURS",
+    "CATALOGUE_INTERVAL_HOURS": "SOURCE_INTERVAL_HOURS",
+    "UPDATE_INTERVAL_HOURS": None,
     "EXCLUDED_CATEGORIES": "EXCLUDE_CATEGORIES",
     "MAX_VIDEOS_PER_CYCLE": None,
     "CONCURRENT_EXTRACTIONS": None,
@@ -33,12 +35,17 @@ class Config:
 
     youtube_api_key: str
     public_base_url: str
-    catalogue_interval_hours: int
     search_query: str
     log_level: str
     exclude_categories: frozenset[str]
     proxy_youtube: bool
     max_parallel_sources: int
+    youtube_bitrate_cap: bool
+    # Per-source interval overrides in hours, by source name. Names are checked
+    # against the real sources where they are known (app wiring), not here.
+    source_interval_hours: dict[str, float] = field(default_factory=dict[str, float])
+    # Per-source page-fetch budgets per refresh, checked the same way.
+    source_budget: dict[str, int] = field(default_factory=dict[str, int])
 
 
 def _int_env(env: dict[str, str], key: str, default: int, minimum: int) -> int:
@@ -57,6 +64,35 @@ def _int_env(env: dict[str, str], key: str, default: int, minimum: int) -> int:
 def _csv_set(raw: str) -> frozenset[str]:
     # Comma-separated, stored casefolded so category matching is case-insensitive.
     return frozenset(p.strip().casefold() for p in raw.split(",") if p.strip())
+
+
+def _per_source_env[T: (int, float)](
+    env: dict[str, str], key: str, kind: type[T], unit: str
+) -> dict[str, T]:
+    """Parse `name=<unit>,…`; a bad entry warns and is skipped, the rest still apply."""
+    out: dict[str, T] = {}
+    for entry in env.get(key, "").split(","):
+        if not entry.strip():
+            continue
+        name, sep, raw = (p.strip() for p in entry.partition("="))
+        try:
+            value = kind(raw)
+        except ValueError:
+            value = None
+        if not (
+            sep and name and value is not None and math.isfinite(value) and value > 0
+        ):
+            log.warning(
+                "%s: ignoring %r — expected name=%s with %s > 0; that source keeps "
+                "its default",
+                key,
+                entry.strip(),
+                unit,
+                unit,
+            )
+            continue
+        out[name] = value
+    return out
 
 
 def _bool_env(env: dict[str, str], key: str, *, default: bool) -> bool:
@@ -97,14 +133,12 @@ def _warn_on_suspect_config(cfg: Config) -> None:
 
 def _warn_legacy_env(env: dict[str, str]) -> None:
     for old, new in _LEGACY_VARS.items():
-        if not env.get(old):
+        if not env.get(old, "").strip():
             continue
         if new:
-            log.warning(
-                "%s is a v1 setting, ignored in v2 — did you mean %s?", old, new
-            )
+            log.warning("%s is no longer used — did you mean %s?", old, new)
         else:
-            log.warning("%s is a v1 setting, ignored in v2 (removed)", old)
+            log.warning("%s is no longer used (removed)", old)
 
 
 def load(env: dict[str, str] | None = None) -> Config:
@@ -120,12 +154,16 @@ def load(env: dict[str, str] | None = None) -> Config:
     cfg = Config(
         youtube_api_key=key,
         public_base_url=e.get("PUBLIC_BASE_URL", "http://localhost:8000").rstrip("/"),
-        catalogue_interval_hours=_int_env(e, "CATALOGUE_INTERVAL_HOURS", 6, 1),
         search_query=e.get("SEARCH_QUERY", "").strip() or _DEFAULT_SEARCH_QUERY,
         log_level=e.get("LOG_LEVEL", "INFO").strip().upper() or "INFO",
         exclude_categories=_csv_set(e.get("EXCLUDE_CATEGORIES", "")),
         proxy_youtube=_bool_env(e, "PROXY_YOUTUBE", default=False),
+        youtube_bitrate_cap=_bool_env(e, "YOUTUBE_BITRATE_CAP", default=True),
         max_parallel_sources=_int_env(e, "MAX_PARALLEL_SOURCES", 4, 1),
+        source_interval_hours=_per_source_env(
+            e, "SOURCE_INTERVAL_HOURS", float, "hours"
+        ),
+        source_budget=_per_source_env(e, "SOURCE_BUDGET", int, "pages"),
     )
     _warn_on_suspect_config(cfg)
     _warn_legacy_env(e)

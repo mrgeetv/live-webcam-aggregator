@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import logging
 import re
+from dataclasses import replace
 from typing import override
 
 from webcam_aggregator.extractors.skyline import stream_token
@@ -42,7 +43,11 @@ _CATEGORY: dict[str, str | None] = {
     "animals": "Animals",
     "unesco": "Sights",
     "volcanoes": "Volcanoes",
+    "etna": "Volcanoes",
+    # Not categories: "from the web" embeds, and a seasonal page listed ahead of the
+    # cams' real categories, which would win as a cam's first listing.
     "live-web": None,
+    "christmas": None,
 }
 
 # Skyline's category index lists every category page; crawling it (vs hardcoding the
@@ -97,6 +102,7 @@ class SkylineSource(HtmlScraperSource[_Ctx]):
     """skylinewebcams.com cams, from `sitemap_en.xml`, categorised from its pages."""
 
     name: str = "skyline"
+    interval_hours: float = 24
     _cat: dict[str, str | None]  # cam URL -> category, filled by _page_urls
 
     def _category_slugs(self) -> list[str]:
@@ -110,7 +116,7 @@ class SkylineSource(HtmlScraperSource[_Ctx]):
 
     @override
     def _page_urls(self) -> list[str]:
-        # Rebuilt each build: the source lives for the process, and a cam Skyline
+        # Rebuilt each refresh: the source lives for the process, and a cam Skyline
         # re-files under another category must not keep its first one.
         self._cat = {}
         slugs = self._category_slugs()
@@ -141,7 +147,7 @@ class SkylineSource(HtmlScraperSource[_Ctx]):
     def _page_meta(self, html: str, url: str) -> tuple[str | None, _Ctx]:
         m = _H1.search(html)
         name = _LIVECAM_SUFFIX.sub("", decode_entities(m.group(1)).strip()) if m else ""
-        return self._cat.get(url), (name, _breadcrumb_geo(html))
+        return None, (name, _breadcrumb_geo(html))
 
     @override
     def _title_for(
@@ -149,7 +155,11 @@ class SkylineSource(HtmlScraperSource[_Ctx]):
     ) -> str:
         name, geo = ctx
         # geo is the breadcrumb (English place names), not the native URL path.
-        return with_location_parts(name, geo, drop=category or "")
+        return with_location_parts(name, geo)
+
+    @override
+    def _listed(self, cam: Candidate) -> Candidate:
+        return replace(cam, category=self._cat.get(cam.source_page_url))
 
     @override
     def _candidates(self, html: str, url: str) -> list[Candidate]:

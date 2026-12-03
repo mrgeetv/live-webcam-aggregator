@@ -1,6 +1,14 @@
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Any, NoReturn
+import errno
+import io
+import logging
+import os
+import signal
+import subprocess
+import sys
+from pathlib import Path
+from typing import TYPE_CHECKING, Any, NoReturn, cast, override
 
 import googleapiclient.discovery
 import pytest
@@ -8,21 +16,25 @@ import pytest
 import webcam_aggregator.app as _app
 from webcam_aggregator.app import (
     NoExtractorError,
-    _source_status_for,  # pyright: ignore[reportPrivateUsage]
     make_liveness_check,
     origin_of,
 )
-from webcam_aggregator.catalogue import Hist
 from webcam_aggregator.config import Config
 from webcam_aggregator.extractors.base import Resolved
 from webcam_aggregator.fetch import (
     Fetcher,
+    FetchStats,
+    HostPacer,
     _ImpersonatingSession,  # pyright: ignore[reportPrivateUsage]
 )
 from webcam_aggregator.models import Candidate
+from webcam_aggregator.sources.base import HtmlScraperSource
+from webcam_aggregator.store import Store
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Iterator
+    from collections.abc import Callable, Iterator, Mapping
+
+    from webcam_aggregator.sources.youtube_api import YoutubeApiSource
 
 # ---------------------------------------------------------------------------
 # origin_of helper — must return the scheme+host with trailing slash
@@ -141,6 +153,37 @@ def test_liveness_check_fetch_verifies_hls() -> None:
     assert make_liveness_check(resolve, _upstream({}))(cand) == "dead-manifest"
     dash = _upstream({"https://cdn.x/p.m3u8": "<?xml?><MPD/>"})
     assert make_liveness_check(resolve, dash)(cand) == "dead-manifest"
+
+
+@pytest.mark.parametrize(
+    "outcome", ["timeout", "conn-error", "host-backoff", "http-503"]
+)
+def test_liveness_says_unreachable_when_the_manifest_never_answered(
+    outcome: str,
+) -> None:
+    def resolve(_id: str, _url: str) -> Resolved:
+        return Resolved(url="https://cdn.x/p.m3u8", stream_type="hls", ttl_seconds=None)
+
+    fetch = _upstream({"https://cdn.x/p.m3u8": (None, outcome)})
+    assert make_liveness_check(resolve, fetch)(_probe_candidate()) == "unreachable"
+
+
+def test_liveness_says_unreachable_when_the_resolver_never_got_an_answer() -> None:
+    class _TimingOut(Fetcher):
+        @override
+        def get_with_outcome(
+            self, url: str, timeout: float = 20.0
+        ) -> tuple[str | None, str]:
+            return None, "timeout"
+
+    get = _app._resolver_get(_TimingOut())  # pyright: ignore[reportPrivateUsage]
+
+    def resolve(_id: str, url: str) -> Resolved:
+        get(url)
+        raise AssertionError
+
+    check = make_liveness_check(resolve, _upstream({}))
+    assert check(_probe_candidate()) == "unreachable:resolver fetch failed: timeout"
 
 
 def test_liveness_rejects_an_empty_playlist() -> None:
@@ -266,7 +309,7 @@ def test_liveness_check_trusts_non_hls_resolve() -> None:
 
 
 def test_build_app_starts_without_youtube_when_client_init_fails(
-    monkeypatch: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     """A failed YouTube client init degrades gracefully.
 
@@ -282,40 +325,103 @@ def test_build_app_starts_without_youtube_when_client_init_fails(
     cfg = Config(
         youtube_api_key="dummy",
         public_base_url="http://localhost",
-        catalogue_interval_hours=6,
         search_query="q",
         log_level="INFO",
         exclude_categories=frozenset(),
         proxy_youtube=False,
         max_parallel_sources=4,
+        youtube_bitrate_cap=True,
     )
-    store, _cache, rebuild, source_status = _app.build_app(cfg)
-    assert store is not None
-    assert callable(rebuild)
-    assert callable(source_status)
-    # Cold start: no rebuild has run, so nothing is unhealthy yet (the top-level
-    # `ready` gates that window) and every expected source is listed at zero — never
-    # an empty {}.
-    st = source_status()
+    app = _app.build_app(cfg, tmp_path / "s.db")
+    assert "youtube-api" not in app.scheduler.intervals
+    # Cold start: no refresh has run, so nothing is unhealthy yet (`ready` gates that
+    # window) and every expected source is listed — never an empty {}.
+    st = app.source_status()
     assert st["unhealthy"] == []
+    assert st["ready"] is False
     assert st["sources"], "expected the source roster to be listed at cold start"
-    # The /health handler indexes this unguarded — losing it from the real
-    # source_status() would be a 500 on /health with an otherwise green suite.
-    assert st["last_build_seconds"] is None
     assert all(
-        s
-        == {
-            "kept": 0,
-            "discovered": 0,
-            "crashed": False,
-            "status": "unknown",
-        }
+        s["status"] == "unknown" and s["last_refresh_at"] is None
         for s in st["sources"].values()
     )
 
 
+def _cfg(source_interval_hours: dict[str, float] | None = None) -> Config:
+    return Config(
+        # a key, so googleapiclient never goes looking for cloud credentials
+        youtube_api_key="k",
+        public_base_url="http://localhost",
+        search_query="q",
+        log_level="INFO",
+        exclude_categories=frozenset(),
+        proxy_youtube=False,
+        max_parallel_sources=4,
+        youtube_bitrate_cap=True,
+        source_interval_hours=source_interval_hours or {},
+    )
+
+
+def test_each_source_refreshes_on_its_declared_interval(tmp_path: Path) -> None:
+    intervals = _app.build_app(_cfg(), tmp_path / "s.db").scheduler.intervals
+    hourly = {"explore", "shareju", "earthcam", "livespotting", "livefromiceland"}
+    daily = {"skyline", "tomarigi"}
+    assert {n for n, h in intervals.items() if h == 1} == hourly
+    assert {n for n, h in intervals.items() if h == 24} == daily
+    assert intervals["windy"] == 2
+    rest = set(intervals) - hourly - daily - {"windy"}
+    assert rest
+    assert all(intervals[n] == 6 for n in rest)
+
+
+def test_interval_overrides_apply_and_unknown_names_warn(
+    caplog: pytest.LogCaptureFixture, tmp_path: Path
+) -> None:
+    cfg = _cfg(source_interval_hours={"skyline": 48, "skyfine": 2})
+    with caplog.at_level(logging.WARNING, logger="webcam-aggregator"):
+        intervals = _app.build_app(cfg, tmp_path / "s.db").scheduler.intervals
+    assert intervals["skyline"] == 48
+    assert "skyfine" not in intervals
+    assert "SOURCE_INTERVAL_HOURS" in caplog.text
+    assert "skyfine" in caplog.text
+
+
+def test_budget_overrides_apply_to_page_cached_sources_only(
+    caplog: pytest.LogCaptureFixture, tmp_path: Path
+) -> None:
+    budgets = {"skyline": 5, "explore": 3, "skyfine": 2}
+    with caplog.at_level(logging.WARNING, logger="webcam-aggregator"):
+        sources, _ = _app._build_sources(  # pyright: ignore[reportPrivateUsage]
+            None, HostPacer(), Store(tmp_path / "s.db"), budgets
+        )
+    by_name = {s.name: s for s in sources}
+    assert isinstance(by_name["skyline"], HtmlScraperSource)
+    assert by_name["skyline"].budget == 5
+    feratel = by_name["feratel"]
+    assert isinstance(feratel, HtmlScraperSource)
+    assert feratel.budget is None
+    assert "SOURCE_BUDGET" in caplog.text
+    assert "explore, skyfine" in caplog.text  # not page-cached, and unknown
+
+
+def test_last_hour_lines_carry_the_prefix(caplog: pytest.LogCaptureFixture) -> None:
+    """The cross-source liveness and pacing lines say which window they summarise."""
+    resolver, probe = FetchStats(), FetchStats()
+    resolver.record("www.skylinewebcams.com", "http-404")
+    probe.record("cdn.example", "ok")
+    pacer = HostPacer()
+    with caplog.at_level(logging.INFO, logger="webcam-aggregator"):
+        _app._report_last_hour(  # pyright: ignore[reportPrivateUsage]
+            {"resolver": resolver, "probe": probe}, pacer
+        )
+    assert (
+        "last hour: liveness resolver: 1 fetched, 1 failed: "
+        "1x http-404 www.skylinewebcams.com"
+    ) in caplog.text
+    assert "liveness probe" not in caplog.text  # nothing failed: no line
+
+
 def test_only_fingerprint_gated_sources_get_the_impersonating_transport(
-    monkeypatch: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     """wildlife-trusts' index 403s the requests client on its TLS fingerprint.
 
@@ -333,36 +439,252 @@ def test_only_fingerprint_gated_sources_get_the_impersonating_transport(
                 return iter(())
 
         _Rec.name = name  # pyright: ignore[reportAttributeAccessIssue]
+        _Rec.interval_hours = 6  # pyright: ignore[reportAttributeAccessIssue]
         return _Rec
 
     monkeypatch.setattr(_app, "WildlifeTrustsSource", recorder("wildlife-trusts"))
     monkeypatch.setattr(_app, "ExploreOrgSource", recorder("explore"))
-    cfg = Config(
-        youtube_api_key="",
-        public_base_url="http://localhost",
-        catalogue_interval_hours=6,
-        search_query="q",
-        log_level="INFO",
-        exclude_categories=frozenset(),
-        proxy_youtube=False,
-        max_parallel_sources=4,
-    )
-    _app.build_app(cfg)
+    _app.build_app(_cfg(), tmp_path / "s.db")
     assert isinstance(seen["wildlife-trusts"]._session, _ImpersonatingSession)
     assert not isinstance(seen["explore"]._session, _ImpersonatingSession)
 
 
-def test_health_sources_stay_lean() -> None:
-    """Per-source payload is kept/discovered/crashed/status only.
+def test_build_app_runs_storeless_when_the_store_cannot_open(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    unusable = tmp_path / "no-such-dir" / "webcam-aggregator.db"
+    with caplog.at_level(logging.WARNING, logger="webcam-aggregator.store"):
+        app = _app.build_app(_cfg(), unusable)
+    assert "running storeless" in caplog.text
+    st = app.source_status()
+    assert st["ready"] is False
+    assert st["sources"]
 
-    The diagnostic detail lives on the per-cycle log lines.
-    """
-    history = {"skyline": Hist(last_raw_kept=0, last_discovered=11, last_crashed=False)}
-    st = _source_status_for(["skyline"], history)
-    assert st["sources"]["skyline"] == {
-        "kept": 0,
-        "discovered": 11,
-        "crashed": False,
-        "status": "ok",
-    }
-    assert st["unhealthy"] == ["skyline"]
+
+_STOPPED_STORELESS = """
+import time
+from webcam_aggregator import app, store
+s = store.open_storeless()
+app.stop_on_sigterm(s)
+print("ready", flush=True)
+time.sleep(60)
+"""
+
+
+def test_sigterm_removes_a_storeless_store(tmp_path: Path) -> None:
+    """Without it, each storeless restart leaves a DB and its WAL in /tmp."""
+    src = Path(_app.__file__).parents[1]
+    env = {**os.environ, "TMPDIR": str(tmp_path), "PYTHONPATH": str(src)}
+    proc = subprocess.Popen(  # noqa: S603 - our own interpreter and script
+        [sys.executable, "-c", _STOPPED_STORELESS],
+        env=env,
+        stdout=subprocess.PIPE,
+        text=True,
+    )
+    try:
+        assert proc.stdout is not None
+        assert proc.stdout.readline().strip() == "ready"
+        assert any(tmp_path.iterdir())
+        proc.send_signal(signal.SIGTERM)
+        assert proc.wait(timeout=10) == 0
+    finally:
+        proc.kill()
+        proc.wait()
+    assert not any(tmp_path.iterdir())
+
+
+# ---------------------------------------------------------------------------
+# log_to_file: the persistent copy of the log under /data
+# ---------------------------------------------------------------------------
+
+
+@pytest.fixture
+def our_logger_at_info() -> Iterator[logging.Logger]:
+    """Set the app's logger to INFO, as main() leaves it, restoring it afterwards."""
+    ours = logging.getLogger("webcam-aggregator")
+    before = ours.level
+    ours.setLevel(logging.INFO)
+    yield ours
+    ours.setLevel(before)
+
+
+@pytest.fixture
+def file_handlers() -> Iterator[list[logging.Handler]]:
+    """Collect the root handlers a test adds; remove and close them after."""
+    added: list[logging.Handler] = []
+    yield added
+    for h in added:
+        logging.getLogger().removeHandler(h)
+        h.close()
+
+
+def test_log_to_file_writes_our_info_lines(
+    tmp_path: Path,
+    our_logger_at_info: logging.Logger,
+    file_handlers: list[logging.Handler],
+) -> None:
+    path = tmp_path / "app.log"
+    handler = _app.log_to_file(path)
+    assert handler is not None
+    file_handlers.append(handler)
+    our_logger_at_info.getChild("catalogue").info("skyline: 12 kept / 20 discovered")
+    handler.flush()
+    assert "INFO [webcam-aggregator.catalogue] skyline: 12 kept / 20 discovered" in (
+        path.read_text()
+    )
+
+
+def test_log_to_file_redacts_credentials(
+    tmp_path: Path,
+    our_logger_at_info: logging.Logger,
+    file_handlers: list[logging.Handler],
+) -> None:
+    path = tmp_path / "app.log"
+    handler = _app.log_to_file(path)
+    assert handler is not None
+    file_handlers.append(handler)
+    our_logger_at_info.warning(
+        "search failed: %s", "https://youtube.googleapis.com/v3/search?key=SECRETVALUE"
+    )
+    handler.flush()
+    text = path.read_text()
+    assert "search?key=REDACTED" in text
+    assert "SECRETVALUE" not in text
+
+
+def test_log_to_file_rotates_at_its_cap(
+    tmp_path: Path,
+    our_logger_at_info: logging.Logger,
+    file_handlers: list[logging.Handler],
+) -> None:
+    path = tmp_path / "app.log"
+    handler = _app.log_to_file(path, max_bytes=200, backups=2)
+    assert handler is not None
+    file_handlers.append(handler)
+    for n in range(20):
+        our_logger_at_info.info("line %d of a log that outgrows its cap", n)
+    handler.flush()
+    assert sorted(p.name for p in tmp_path.iterdir()) == [
+        "app.log",
+        "app.log.1",
+        "app.log.2",
+    ]
+    assert path.stat().st_size <= 200
+    assert "line 19 " in path.read_text()
+
+
+def test_log_to_file_that_cant_open_warns_and_carries_on(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    path = tmp_path / "missing-dir" / "app.log"
+    with caplog.at_level(logging.WARNING, logger="webcam-aggregator"):
+        assert _app.log_to_file(path) is None
+    assert f"log: can't write {path}" in caplog.text
+    assert "logging to the container log only" in caplog.text
+
+
+class _FlakyStream(io.StringIO):
+    """A log file's stream whose writes fail while `failing` is set."""
+
+    failing: bool = False
+
+    @override
+    def write(self, s: str, /) -> int:
+        if self.failing:
+            raise OSError(errno.ENOSPC, "No space left on device")
+        return super().write(s)
+
+
+def test_log_file_write_failures_warn_once_and_recover(
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+    capsys: pytest.CaptureFixture[str],
+    file_handlers: list[logging.Handler],
+) -> None:
+    handler = _app.log_to_file(tmp_path / "app.log")
+    assert isinstance(handler, logging.StreamHandler)
+    file_handlers.append(handler)
+    stream = _FlakyStream()
+    handler.setStream(stream)
+    ours = logging.getLogger("webcam-aggregator.catalogue")
+    with caplog.at_level(logging.INFO, logger="webcam-aggregator"):
+        stream.failing = True
+        for n in range(3):
+            ours.info("lost line %d", n)
+        stream.failing = False
+        ours.info("kept line")
+    assert caplog.text.count("can't write") == 1
+    assert "No space left on device" in caplog.text
+    assert caplog.text.count("log: writing") == 1
+    assert "--- Logging error ---" not in capsys.readouterr().err
+    assert "kept line" in stream.getvalue()
+    assert "lost line" not in stream.getvalue()
+
+
+def test_log_to_file_keeps_a_line_utf8_cant_encode(
+    tmp_path: Path, file_handlers: list[logging.Handler]
+) -> None:
+    path = tmp_path / "app.log"
+    handler = _app.log_to_file(path)
+    assert handler is not None
+    file_handlers.append(handler)
+    # Straight to the handler: pytest's own log capture can't carry a lone surrogate
+    # back from an xdist worker.
+    handler.handle(
+        logging.makeLogRecord(
+            {
+                "name": "webcam-aggregator",
+                "levelno": logging.INFO,
+                "levelname": "INFO",
+                "msg": "title %s from a feed",
+                "args": ("Cam \ud800",),
+            }
+        )
+    )
+    handler.flush()
+    assert "title Cam \\ud800 from a feed" in path.read_text()
+
+
+class _ScriptedYoutube:
+    """A YouTube source whose live checks answer, or raise, from a script."""
+
+    _script: list[dict[str, str] | Exception]
+    asked: list[list[str]]
+
+    def __init__(self, *script: dict[str, str] | Exception) -> None:
+        self._script = list(script)
+        self.asked = []
+
+    def live_ids(self, ids: list[str]) -> dict[str, str]:
+        self.asked.append(ids)
+        answer = self._script.pop(0)
+        if isinstance(answer, Exception):
+            raise answer
+        return answer
+
+
+def _live_check(
+    yt: _ScriptedYoutube | None,
+) -> Callable[[list[str]], Mapping[str, str | None]]:
+    source = None if yt is None else cast("YoutubeApiSource", cast("object", yt))
+    return _app._youtube_live_for(source)  # pyright: ignore[reportPrivateUsage]
+
+
+def test_a_youtube_check_asks_about_each_video_once() -> None:
+    yt = _ScriptedYoutube({"A": "Travel & Events"})
+    assert _live_check(yt)(["A", "B", "A"]) == {"A": "Travel & Events"}
+    assert yt.asked == [["A", "B"]]
+
+
+def test_a_failed_youtube_check_says_it_couldnt_ask(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    live = _live_check(_ScriptedYoutube(BrokenPipeError(32, "Broken pipe")))
+    with caplog.at_level(logging.WARNING, logger="webcam-aggregator"):
+        assert live(["A", "B", "A"]) == {"A": None, "B": None}
+    assert "youtube live_ids failed; 2 video(s) not asked about" in caplog.text
+    assert "BrokenPipeError" in caplog.text
+
+
+def test_without_a_youtube_client_no_video_is_asked_about() -> None:
+    assert _live_check(None)(["A", "B"]) == {"A": None, "B": None}

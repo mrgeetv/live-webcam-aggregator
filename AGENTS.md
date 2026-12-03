@@ -1,4 +1,4 @@
-# Project: Live Webcam Aggregator (multi-source, v2)
+# Project: Live Webcam Aggregator (multi-source)
 
 > **Note**: CLAUDE.md is a symlink to this file. Edit AGENTS.md only.
 
@@ -11,37 +11,63 @@ don't bolt new code onto known-bad old code, and don't leave a wart you noticed 
 the next person. (Surfacing a genuinely separate fix for a decision is fine; silently
 skipping it is not.)
 
-## Architecture & Extension Points (v2)
+## Architecture & Extension Points
 
-The app is two phases, decoupled by a catalogue snapshot:
+The app is two phases, decoupled by the live catalogue (`app.LiveCatalogue`):
 
-1. **Catalogue build** (`catalogue.py`, every `CATALOGUE_INTERVAL_HOURS`): sources run
-   **concurrently** (discover + liveness), capped at `MAX_PARALLEL_SOURCES` so total
-   build concurrency stays ~cap × `SCRAPE_WORKERS` no matter how many sources exist, and
-   a source that crashes is isolated (reuses its last good set, the rest proceed). Each
+1. **Per-source refreshes** (`catalogue.Scheduler`): each source refreshes — discover,
+   then liveness — on its own interval: `Source.interval_hours`, declared on the source
+   class, unless `SOURCE_INTERVAL_HOURS` overrides it (`app._intervals_for`). One
+   scheduler thread (`run_forever`) starts due sources, most overdue first, on a pool
+   of `MAX_PARALLEL_SOURCES` workers, so total build concurrency stays ~cap ×
+   `SCRAPE_WORKERS` no matter how many sources exist. A source is due once its interval
+   has passed since its last refresh **finished**, and never runs two refreshes at
+   once, so one that overruns its interval doesn't restart the moment it ends. A source
+   that crashes is isolated (reuses its kept set, the rest proceed). Each
    `Source.discover()` yields `Candidate`s, every title passed once more through
    `base.decode_entities` as it leaves the source (see *Add a source*) →
    liveness filter (YouTube via the Data API batch; everything else via a
    **fetch-verified probe** — `make_liveness_check`
    actually fetches the HLS manifest (and a master playlist's first variant) and drops
    dead/404 and DASH cams; probed **once per distinct `target_url` across sources** —
-   two sources carrying the identical URL share one probe and the verdict counts in
-   each's stats. The key is `target_url`, NOT
+   `catalogue.VerdictTable` is one process-wide table whose verdicts answer for
+   `VERDICT_TTL_SECONDS` (~30 min, in memory only), so two sources carrying the
+   identical URL inside that window share one probe and the verdict counts in each's
+   stats. The key is `target_url`, NOT
    `predisc_key`: the merge identity is lossy (strips tokens, collapses feratel URL
    shapes), so sharing a verdict across it would apply one URL's result to a different
    one) → per-source
-   empty-guard (keeps the last good set if a source collapses ≥50%, needs 2 bad
-   cycles to accept) → `dedupe()`, the one place repeats merge, whether a stream is
-   on several pages of one source or found by several sources: one stream is a
-   shared `predisc_key`, or with none the identical `target_url`. No source drops a
-   repeated stream itself (fetching one page once under several index URLs, or counting
-   a page's repeated embed once when numbering its angles, is index parsing, not a
-   merge). The merge is per field: a category we can map beats one we
+   empty-guard, run when the refresh ends (keeps its previous kept set if a source
+   collapses ≥50%, needs 2 bad refreshes to accept) → **merge after every refresh**,
+   over every source's latest kept set: `dedupe()`, the one place repeats merge,
+   whether a stream is on several pages of one source or found by several sources:
+   one stream is a shared `predisc_key`, or with none the identical `target_url`. No
+   source drops a repeated stream itself (fetching one page once under several index
+   URLs, or counting a page's repeated embed once when numbering its angles, is index
+   parsing, not a merge). The merge is per field: a category we can map beats one we
    can't, a higher-ranked source's beats a lower one's; the longest title wins (which
    is why the decode runs first) unless both copies carry a `name_rank`, when the
-   better-ranked copy gives the title and the base → YouTube cams get
-   their category from the Data API; scraped titles get location appended
-   (`with_location`) → `CatalogueEntry`s with a stable id.
+   better-ranked copy gives the title and the base → category exclusion → YouTube cams
+   get their category from the Data API; scraped titles get location appended
+   (`with_location`) → `CatalogueEntry`s with a stable id, swapped into the
+   `LiveCatalogue`. The id (the playlist's `tvg-id` and `/stream/<id>`) is a copy's
+   `models.stable_id` (source, page, angle), and a merged cam keeps the one it was
+   last served under for as long as any of its copies is still there, the merge
+   winner's own id first (`dedup.assign_ids`, through the store's `cam_alias` map of
+   each copy's id to its cam's, written after each merge and keeping a gone copy's
+   alias for `ALIAS_KEEP_SECONDS`, so the id outlasts every copy being away at once):
+   otherwise the id would follow whichever copy wins the merge, and change
+   every time that source's copy came or went. The guard, the source's log line and the merge all run on the
+   scheduler thread, one finished refresh at a time, so they need no lock. So does the
+   commit after each refresh: the source's raw outcome, status, guard state, refresh
+   times and whole kept set go to the store (below) in one transaction, and a refresh
+   cut short by a restart is simply lost. At startup the scheduler loads every stored
+   source and merges at once, before the HTTP server starts, so the playlist and the
+   `/stream/<id>` URLs players hold survive a restart; only due sources refresh, a set
+   older than `catalogue.STALE_INTERVALS` × its interval (the same bound /health calls
+   `overdue`), or stamped in the future, is dropped and that source starts as new, and a restored `status` keeps a
+   `still dead` run going without a fresh transition WARNING. On a true cold start the
+   playlist serves from the first finished refresh and grows as the others land.
 2. **On-demand serve** (`serving.py` + `app.py` handler): the playlist holds stable
    `/stream/<id>` URLs. On play, `ResolveCache` resolves the upstream via the
    `Registry`→`Extractor`, and the HLS manifest is proxied — child manifests rewritten
@@ -76,24 +102,41 @@ The app is two phases, decoupled by a catalogue snapshot:
    ~10h windows (~6000 segments) whatever YouTube does. It carries the `#EXT-X-KEY` /
    `#EXT-X-MAP` in force at the cut onto the first kept segment, since either tag
    governs every segment after it.
-   A redirected cam's cached resolve can also go dud well before its token expires:
-   its segments 403 while a fresh resolve of the same broadcast (same `id/<vid>.N`,
-   so not a reconnect) plays, and the server never sees it, because the player
-   fetches googlevideo itself. So `ResolveCache.record_redirect` reads a player back
-   for the same `/stream/<id>` between `RETRY_MIN_GAP` and `RETRY_WINDOW` after the
-   last redirect as a retry, and serves it a fresh resolve (logged at INFO). The gap
-   floor skips the start-up double-open players such as TiviMate and IPTV Player do;
-   requests inside it don't restart it, so a fast retry loop still counts. An entry
-   refreshed within `RETRY_MIN_AGE` stands, and anyone arriving during the fresh
-   resolve waits for it, so a retry burst costs one yt-dlp call. Retries that keep
-   coming double that age floor per resolve, up to `RETRY_MAX_AGE`, until the cam
-   goes quiet for a window: then fresh URLs are failing too (a leash, yt-dlp
-   blocked), and re-resolving at the floor rate would only hammer YouTube. A failed fresh
-   resolve keeps the old URL, since the "retry" may be a second viewer of a working
-   cam. The cost of a false retry (a second viewer, zapping back) is a yt-dlp wait
-   on channel open for everyone opening that cam meanwhile. Redirect path only:
-   proxied, the player polls `/stream/<id>` as its live playlist, so with
-   `PROXY_YOUTUBE=true` a dud cached resolve still holds until its TTL.
+   **A cached resolve gone bad is resolved afresh, on every kind of cam.** A token
+   lapses, a host moves, or (YouTube) a cached URL goes dud well before its token
+   expires: its segments 403 while a fresh resolve of the same broadcast (same
+   `id/<vid>.N`, so not a reconnect) plays. How the server finds out depends on the path:
+   - **Proxied** (most non-YouTube cams): it fetches the manifest itself, so when
+     `/stream`'s manifest fetch fails or is unplayable it resolves afresh once and
+     tries again before refusing the player (`manifest failed, re-resolving` at INFO),
+     unless the fresh resolve hands back the same URL. A child playlist that fails
+     through `/m` marks the cached resolve (`ResolveCache.mark_failed`), so the
+     player's next `/stream` gets a fresh one (`child playlist failed, re-resolving`).
+   - **Redirected** (an mp4, a `_DIRECT_PLAYBACK_HOSTS` session, YouTube by default):
+     the player fetches the upstream itself and the server never sees it fail. So
+     `ResolveCache.record_redirect` reads a player back for the same `/stream/<id>`
+     between `RETRY_MIN_GAP` and `RETRY_WINDOW` after the last redirect as a retry,
+     and serves it a fresh resolve (`player retry, re-resolving` at INFO). The gap
+     floor skips the start-up double-open players such as TiviMate and IPTV Player
+     do; requests inside it don't restart it, so a fast retry loop still counts. A
+     request whose `Range` starts part way into the file is a player carrying on an
+     mp4, never a retry: a fresh resolve could hand it a different clip at that
+     offset. A feratel clip ending inside the window does read as a retry, which is
+     harmless: the fresh resolve is the next clip.
+
+   Either way an entry refreshed within `RETRY_MIN_AGE` stands, so a dead upstream
+   (not a dead URL) costs one resolve a window. Each failure claims its re-resolve
+   (`ResolveCache.claim_reresolve`, `take_failure`, `record_redirect`), so failures
+   seen together claim one between them, and anyone arriving during the fresh
+   resolve waits for it. Failures that keep coming, of any kind, double the age
+   floor per resolve, up to `RETRY_MAX_AGE`, until the cam goes quiet for a
+   window: then fresh URLs are failing too (a leash, yt-dlp blocked, a dead
+   variant), and re-resolving at the floor rate would only hammer the upstream. A failed fresh resolve keeps the old URL, since the "retry"
+   may be a second viewer of a working cam. The cost of a false retry (a second
+   viewer, zapping back) is a resolve's wait on channel open for everyone opening
+   that cam meanwhile. What stays unseen: a proxied cam whose segments alone fail,
+   since segments go straight to the CDN by default, holds its cached resolve until
+   its TTL (with `PROXY_YOUTUBE=true`, a dud YouTube resolve is this case).
 
 **`build_app()` in `app.py` is the wiring seam**, with its parts in the helpers beside it
 (`_build_resolvers`, `_build_sources`). To extend:
@@ -105,51 +148,102 @@ The app is two phases, decoupled by a catalogue snapshot:
   genuinely need one. `_NEVER_A_STREAM_HOSTS` drops the same class of noise for
   analytics/consent iframes (googletagmanager) and the Waze traffic map that sit beside
   a page's real player, and a non-http(s) target (a consent placeholder's `about:blank`)
-  goes the same way. That denylist is ONLY for hosts serving no video at all — an embed
-  we simply can't play yet (ivideon, rtsp.me, angelcam) stays a `no-extractor` drop on
-  purpose, so the report keeps listing real gaps rather than hiding them. The ladder's
-  last-resort iframe fallback takes the page's first iframe that survives these checks
-  (its `src` entity-decoded, as an HTML attribute), never simply its first iframe: CMS
-  pages open `<body>` with GTM's `<noscript>` frame, and reading that one hides the
-  player below it.
-- **Add a source** — implement the `Source` protocol (`sources/base.py`): a `name`
-  and `discover() -> Iterable[Candidate]`. HTML scrapers subclass `HtmlScraperSource`
+  goes the same way. That denylist is ONLY for hosts serving no video at all — an
+  embed we simply can't play yet (ivideon, rtsp.me, angelcam) stays a `no-extractor`
+  drop on purpose, so the report keeps listing real gaps rather than hiding them. The
+  ladder's last-resort iframe fallback takes the page's first iframe that survives these
+  checks (its `src` entity-decoded, as an HTML attribute), never simply its first
+  iframe: CMS pages open `<body>` with GTM's `<noscript>` frame, and reading that one
+  hides the player below it. A feratel embed, whatever its shape (`webtvfc.`,
+  `//webtv.`, `design=`/`lg=` params), becomes the feratel source's own
+  `webtv.feratel.com/webtv/?cam=<id>` (`base._canonical_target`, in the ladder and in
+  every base scraper's page step, so camscape's JSON-built ones too), so every
+  source's copy of a cam shares one liveness verdict.
+- **Add a source** — implement the `Source` protocol (`sources/base.py`): a `name`,
+  an `interval_hours` (6 unless the site's cost or churn says otherwise: hourly for a
+  single-call feed, daily for a crawl of thousands of pages), and
+  `discover() -> Iterable[Candidate]`. HTML scrapers subclass `HtmlScraperSource`
   (`sources/base.py`) and implement three hooks — `_page_urls()` (the cam detail-page
   URLs), `_page_meta(html, url)` (per-page `(category, ctx)`), and `_title_for(cand,
   url, category, ctx)` — the base owns the concurrent crawl + the extraction ladder.
   Override `_candidates(html, url)` too when a site's embeds aren't in the standard
   ladder (e.g. Skyline's Clappr token / a `videoId` JS var → a page or watch URL), or
   when the stream takes a second hop: a player page (camsecure) or a stream API
-  (whatsupcams) is fetched inside `_candidates`. Each base worker runs one page's
+  (whatsupcams) is fetched inside `_candidates`. Override `_listed(cam)` when the
+  index, not the page, gives a cam's category, name or place (skyline, cxtvlive,
+  webcamera.pl): those hooks then say only what the page says. Each base worker runs one page's
   whole step (fetch, `_page_meta`, `_candidates`, titles), so a second hop is as
   concurrent as the first and the stream carries cams, not page bodies; the hooks
-  therefore run on worker threads and must not mutate the source (per-build state is
+  therefore run on worker threads and must not mutate the source (per-refresh state is
   built in `_page_urls`). A stream on several pages is yielded once per page, and
   `dedupe()` merges the copies by the same rule it applies across sources; the base
-  never drops them itself. Any other fetch map whose results are page bodies (a
+  never drops them itself. **The page cache comes free from the base**
+  (`sources/page_cache.py`): the index is read every refresh (windy's grid scan, too
+  costly for that, is stored through `PageCache.listing`/`save_listing` and read again
+  only when due), but a page is fetched
+  only when it has no record (new, evicted, or listed with a `<lastmod>` newer than
+  its record: return a `{url: lastmod}` dict from `_page_urls`, via
+  `base.sitemap_lastmods`, when the index carries one) or its record is due (after a
+  random 50-100% of the class's `max_age_days`), up to the class's `budget` (None =
+  uncapped; `SOURCE_BUDGET` overrides it). Selection takes failed pages first, then
+  those with no record, then the due and evicted, oldest record first. A record is
+  what the PAGE said, its titled cams, never its body or a token: anything the index
+  says (skyline's category, cxtvlive's geo) goes on in the `_listed` hook, which the
+  base runs on every cam it yields, fetched or reused, so it is never frozen into a
+  record. A change to what pages yield bumps the source's `record_version` (or the
+  base's `RECORD_VERSION`): records from another version are due at once, serving until
+  re-fetched, and a hook in `.claude/settings.json` reminds whoever edits a source. A
+  page step's verdict is every fetch it made, noted per thread by
+  `page_cache.StepFetch`, so a hop that fails counts against its page (a hop's 404/410
+  is an answer, not a failure): a hook's fetches must stay on the step's thread. A
+  failed fetch keeps the old record and is retried first; three in a row wait like a
+  fresh record (a page with no record yet, a day). A 404/410 writes an empty record.
+  An empty 200 is believed only while the site still shows cams, judged on telling
+  answers (a page with cams, or one that had cams going empty for the first time): the
+  refresh's own when it has 5, else the latest 5 across refreshes, else the last
+  verdict. A page that had cams must answer empty twice;
+  otherwise it counts as a failure and WARNs as a soft block, so a challenge page can't
+  blank the records, a first crawl's included. Liveness acts on REUSED records only (a
+  freshly fetched one stands: fetching it again finds the same targets): a
+  `dead-manifest` or `resolve-failed` cam evicts its record (due at once, its cams
+  kept until the re-fetch), unless 80% of the reused cams fail across at least 5 pages
+  (a probe-side outage, WARNed); a page whose cams are
+  all `yt-offline` is due within a day, since it may now embed a new broadcast. Only a
+  real answer evicts: a fetch that got none (`fetch.NO_ANSWER`) is `unreachable`.
+  Early stop counts the page's own fetch over the crawl's last 20, so a refresh after
+  a blocked one judges the site on what it answers now; a WARNING on 5 refusals in a
+  row counts across refreshes, since a small site never fetches 20. An index with any failed fetch adds pages but drops none,
+  and one under half its last size drops nothing until it stays that small a second
+  refresh. A failed store read crawls as if there were no records and writes none.
+  Sources off the base stay uncached: the API-fed ones (explore,
+  earthcam, shareju, livespotting, youtube-api) and
+  wildlife-trusts, which names a cam by comparing several pages. Any other fetch map whose results are page bodies (a
   source's own `discover()`, or an index crawl in `_page_urls`) goes through
   `fetch.thread_imap` (an ordered stream with a bounded buffer), not `thread_map`,
   which holds every result until the last call finishes — a whole sitemap's pages at
   once, stacked across the sources building together. Maps with
   small results stay on `thread_map` (the docstrings say why).
   Add the instance to `active_sources` in `app._build_sources`, built with
-  `_source_fetcher(name)` — `impersonate=True` when the site's Cloudflare gate 403s
+  `_source_fetcher(name)` (and, on the base, `pages=_pages(name)`: a startup check
+  raises if a scraper has no page records) — `impersonate=True` when the site's Cloudflare gate 403s
   `requests` on its TLS/HTTP2 fingerprint (see the security model). Set `Candidate.predisc_key` so
   dedup can merge it (`yt:<id>` for YouTube, `hls:<normalised>` for direct m3u8, the
   site's own cam id where its URLs vary — `feratel:`, `viewsurf:`, `hdontap:`, in
   `base.predisc_key` — and `None` = merged only with an identical `target_url`). A
   source that finds one cam in several places of differing authority sets
   `Candidate.name_rank` on each copy rather than merging them itself. A source never
-  puts a token it fetched into `target_url`: a target outlives the build that found
+  puts a token it fetched into `target_url`: a target outlives the refresh that found
   it, so a baked-in token lapses while the catalogue still holds the cam. A CDN that
   needs one gets an extractor that mints it at resolve time (beachcam's). Text a source
   reads out of a page (a title, a name, a category) goes through `base.decode_entities`
   as it is read, before any suffix
   strip or geo check compares it (`&#8211;` is not `–`, and `St. John&#39;s` misses
-  its own geo and repeats it); the build runs every title through it again, for text
+  its own geo and repeats it); each refresh runs every title through it again, for text
   a source passed straight through (Data API snippets, JSON feeds). It decodes only
   numeric references and exact `name;` entities, so a second pass leaves clean text
   like `Hot&notcold` alone (`html.unescape` stays for URLs read out of attributes).
+  It also turns a lone surrogate (a JSON feed's `\ud800` escape) into U+FFFD, which
+  neither the playlist's UTF-8 nor SQLite can encode.
   Add the site to the README *Sources* table and the module to DEVELOPMENT's
   project-structure tree in the same change.
 - **Add an extractor** — implement the `Extractor` protocol (`extractors/base.py`):
@@ -217,12 +311,13 @@ The app is two phases, decoupled by a catalogue snapshot:
   "top N failing hosts" view ranks it below healthy sources' routine dead-cam probes —
   the worse the outage, the better it hides. The second seam is the liveness probe,
   which returns a **reason** (`models.NO_EXTRACTOR` / `RESOLVE_FAILED` /
-  `DEAD_MANIFEST` / `YT_OFFLINE`, optionally `":<detail>"`) that `filter_source`
+  `DEAD_MANIFEST` / `UNREACHABLE` / `YT_OFFLINE`, optionally `":<detail>"`) that `filter_source`
   counts. Log **hostnames** in aggregates; full URLs only via `serving.loggable()`,
   which keeps the query string at DEBUG only. At INFO it trims through
   `logging_redaction.trim_url`: the params that name a cam stay, on the site they
   name it on (`_ID_PARAMS` — YouTube's `v=`, feratel's `cam=`), and googlevideo's
-  path, which carries our egress IP and the signature, is cut to route and video id.
+  path, which carries our egress IP and the signature, is cut to route, video id and
+  format (`itag/<n>`).
   The `resolve-failed:<detail>` strings have every URL they quote trimmed the same
   way, query and all (`trim_urls(..., keep_ids=False)`), before they reach the INFO
   aggregate, since an extractor error often quotes its target URL, token and all —
@@ -231,7 +326,8 @@ The app is two phases, decoupled by a catalogue snapshot:
   bucket instead of thousands of URL-prefix ones. A third seam covers what
   the per-source stats can't see: the cross-source liveness fetchers (resolver +
   probe) carry their own named `FetchStats`, and the pacer counts per-host
-  penalties/backoff — both drained per rebuild into one INFO line each. The fourth
+  penalties/backoff — both drained on an hourly timer (`app._report_last_hour`) into
+  one `last hour:` INFO line each, since no single build spans every source any more. The fourth
   seam is the serve path: every request it refuses or relays as an upstream error
   logs a WARNING naming the entry id, the `loggable()` target or upstream, and why —
   the resolve error (`logging_redaction.describe_error`, kept on the negative cache
@@ -242,12 +338,16 @@ The app is two phases, decoupled by a catalogue snapshot:
   same way. These lines fire per player request, and a failing cam repeats itself
   every few seconds per viewer, so `serving.RepeatLimiter` admits each (line, stream,
   reason) once a minute and the next one to log counts the repeats since. The id in
-  `/m` and `/s` comes from the request path unchecked (the signature covers only the
-  upstream URL), so a line echoes it only in the shape we issue, and the lines a
+  `/m` and `/s` comes from the request path, checked only by the signature (which
+  covers the id and the upstream URL together, so one cam's URL can't act on
+  another), so a line echoes it only in the shape we issue, and the lines a
   client can trigger without a valid URL (bad signature, unknown id) share one key
   across all ids: made-up ids can't flood the log or grow the limiter. All of this
   detail is LOG-ONLY: `/health` stays a compact WHAT summary (per-source
-  `kept`/`discovered`/`crashed`/`status`, plus `last_build_seconds`).
+  `kept`/`discovered`/`crashed`/`status` plus `last_refresh_at`/`last_refresh_seconds`/
+  `interval_hours`, built by `app.source_status_for`; `overdue` = last refresh
+  finished over 2× its interval ago, unhealthy like `dead`) plus the store's `store`
+  (see *The store* below).
 - **Add a config/env var** — parse it in `config.py` via the `_*_env` helpers, and
   ALWAYS validate: a bad/unparseable value must log a `WARNING` at startup and fall
   back to the default, never crash or silently misbehave (e.g. `_int_env` warns on a
@@ -258,38 +358,57 @@ The app is two phases, decoupled by a catalogue snapshot:
 **Hard-won lessons (don't relearn these):**
 
 - **Anything that changes the egress IP (a VPN, a new host, a proxy) can get a scraper
-  blocked**, and the block does not look like an error. Two properties make it easy to
+  blocked** (and kills the Data API's pooled connection: see the wedged-connection
+  lesson below), and the block does not look like an error. Two properties make it easy to
   miss, which is why the per-source fetch/liveness aggregation above exists: a **total
   block produces very few requests** (a source that can't read its index never reaches
   its cam pages — skyline manages a dozen fetches), so anything ranking failures globally
   buries the worst outages; and a block **can return HTTP 200** (a challenge or consent
   page), so "0 failed" is not the same as "nothing wrong" — fetched-ok-but-extracted-
   nothing needs its own warning. A gradual decline rather than a cliff points at
-  progressive challenge/rate-limiting rather than a hard IP ban.
+  progressive challenge/rate-limiting rather than a hard IP ban. A hard ban can also
+  answer nothing at all (camscape drops the connection): every fetch times out, which
+  the source line flags as `no connection`, and only a fetch from another network
+  tells it from an outage.
 - **A Cloudflare `Just a moment...` 403 is not proof the page needs JavaScript.** It is
   also what a TLS/HTTP2 **fingerprint** gate serves to `requests`, whatever the headers.
   Before writing a source off, A/B the same URL from the same egress through curl_cffi
   (`impersonate="chrome"`): a 200 means a fingerprint gate, and `impersonate=True` on that
   source's Fetcher fixes it. A 403 through every profile means an interactive
   (Turnstile) challenge, which no client-side change gets past.
-- **A build can rate-limit itself off its biggest source.** A source's whole worker
+  A bot rule can also 403 one header: from a VPN egress, beachcam's CloudFront 403ed
+  every plain-transport request offering `zstd`, whatever the User-Agent and with or
+  without `br`, and answered 200 without it (while curl_cffi offering `zstd` got 200,
+  so its TLS fingerprint likely counts too). requests offers `zstd` by default
+  wherever Python can decode it, so the plain `Fetcher` pins `Accept-Encoding: gzip,
+  deflate`. When a host 403s the `Fetcher`, A/B its headers one at a time from the same
+  egress: the rule can depend on the egress and change over time.
+- **A refresh can rate-limit itself off its own source.** A source's whole worker
   pool aims at ONE host, and the liveness phase then re-fetches the same site through
   the resolver at zero delay — the site sheds load (429/503) and every shed response
   is a cam silently missing from the playlist, with the resolver phase (not the polite
   scrape) as the bigger offender. Every build-side `Fetcher` therefore shares a
-  reactive `fetch.HostPacer`: idle until a host sheds, then per-host spacing plus a
-  growing cooldown that gates the RETRY past the shedding window (that recovery is the
-  whole mechanism — a retry that fires straight back into the burst just loses the cam
-  twice), escalating to a fail-fast breaker (`host-backoff` outcome — on the SOURCE's
+  reactive `fetch.HostPacer`: idle until a host sheds (a 429/503, or a connect that
+  fails: dropped or refused, which is how feratel's player host blocks an IP; not a
+  read timeout, a reset, TLS or a lookup, and not a failed connect once the host has
+  answered since the last one, since a host failing some connects still serves the
+  rest and slowing down never cures that),
+  then per-host spacing plus a growing cooldown that gates the RETRY past the shedding
+  window (that recovery is the whole mechanism — a retry that fires straight back into
+  the burst just loses the cam twice), escalating to a fail-fast breaker (`host-backoff` outcome — on the SOURCE's
   log line for the scrape phase, on the cross-source `liveness` line for the
   resolver/probe phase) so a hard-blocked host costs minutes, not an unbounded
   build. Three scope rules that must survive refactors: serve-time fetchers stay
   UNPACED (a build-inflicted cooldown must not stall playback — hence the
   build/serve extractor-set split); `get_segment` is never
   paced; and yt-dlp/googleapiclient traffic doesn't pass through `Fetcher`, so the
-  pacer doesn't cover it. Because a fetch that recovers on its gated retry records
-  `ok`, the `pacing` penalty counters — not `http-503` counts — are the honest measure
-  of how hard a host is shedding. The pacer holds nothing while a thread waits
+  pacer doesn't cover it. A connect has its own short timeout (`fetch.CONNECT_TIMEOUT`)
+  inside the read timeout, so a host dropping connects costs seconds a request, not
+  the whole timeout, before the breaker opens. The resolver and probe fetchers serve
+  every running refresh at once, so their connection pools are sized to
+  `MAX_PARALLEL_SOURCES` × `SCRAPE_WORKERS`. Because a fetch that recovers on its gated
+  retry records `ok`, the `pacing` penalty counters — not `http-503` counts — are the
+  honest measure of how hard a host is shedding. The pacer holds nothing while a thread waits
   (sleep-only), which is why it may safely span the nested build pools.
 - **An expired token usually answers 200, not 404 — with an EMPTY playlist.** Handed a
   lapsed or bogus token, a CDN commonly returns a well-formed HLS document listing
@@ -347,7 +466,27 @@ The app is two phases, decoupled by a catalogue snapshot:
   does NOT fix this: googleapiclient retries via `http.request()`, which pulls the same
   wedged connection back out of that dict. The Http object has to be **replaced** —
   hence `YoutubeApiSource` taking a client **factory** and calling `_drop_client()` on
-  any failure (`build()` with `static_discovery=True` costs ~5 ms and no network). Note
+  any failure (`build()` with `static_discovery=True` costs ~5 ms and no network). An
+  idle pooled connection also dies whenever the egress changes (a VPN connecting) or a
+  NAT forgets it, so the first call after one fails even on a client rebuilt since the
+  last failure: a call that fails on the connection (an `OSError`) is retried once on
+  the fresh client (`YoutubeApiSource._execute`), and an API error never is, since it
+  reached YouTube and a retry only spends quota. A live check that still fails (or a
+  day's quota gone) maps each video to None, never reads it as off air: a
+  `yt-offline` verdict would make every such page record due within a day (all of
+  tomarigi's) and drop the YouTube cams of a mixed source silently, below its
+  empty-guard. The scheduler then serves the source's own last copies of those cams
+  for one refresh (`catalogue._carry_unasked`; a cam it didn't hold before drops as
+  `unreachable`), the risk of a broadcast ending meanwhile being the one every
+  interval carries. Like the guard's, the carry is served but not counted: the log
+  line, `status` and /health count what the refresh verified, so a failed check
+  shows at once. A second failed check in a row drops them from the kept set too, so
+  the guard can't serve them a third interval, and a crash between two failed checks
+  doesn't reset the count. The count lives in memory, so a restart allows one more
+  carry. A memory of answers
+  across sources can't do this job: a source's checks are always more than its
+  interval apart, since the next refresh starts an interval after the last one
+  finished. Without a client no video is asked about. Note
   `videos.list` (1 unit) can succeed while `search.list` (100 units) fails, so "one
   YouTube call works" doesn't rule out quota.
 - **Every env var the docs promise must be in `docker-compose.yml`'s `environment:`
@@ -355,7 +494,9 @@ The app is two phases, decoupled by a catalogue snapshot:
   default — `SEARCH_QUERY` and `EXCLUDE_CATEGORIES` were missing for months. Compose
   forwards `${VAR:-}` as an empty string when a var is absent, so `config._int_env`,
   `_bool_env` and `fetch.resolve_scrape_workers` all treat **blank as unset**, not as an
-  invalid value to warn about.
+  invalid value to warn about. The one deliberate exception is `DATA_DIR`: compose reads
+  it for the `/data` bind mount and the app never sees it (the DB path is hard-coded),
+  so it stays out of `environment:`.
 
 - Route ipcamlive **`player/player.php` URLs and bare `www.ipcamlive.com/<alias>` share
   pages** to the resolver; direct `s*.ipcamlive.com/.../stream.m3u8` (the majority) must
@@ -380,7 +521,17 @@ The app is two phases, decoupled by a catalogue snapshot:
   serve-time resolve is separate and fresh (tokens expire). Don't merge them.
 - yt-dlp is forced to an **HLS** format (`-f b[protocol*=m3u8]`) — some live streams
   default to DASH (`.mpd`) which the HLS proxy can't serve; `serve_stream` rejects
-  any non-`#EXTM3U` body (so DASH-only cams are dropped, not served broken).
+  any non-`#EXTM3U` body (so DASH-only cams are dropped, not served broken). The
+  player gets that ONE format with no ladder to step down, so `YOUTUBE_BITRATE_CAP`
+  (on by default) first tries the best HLS at or under ~4.7 Mbps (`[tbr<=?4700]`). It is a
+  bitrate cap, not an fps one: YouTube declares two ladders, and the lighter one's
+  1080p30 (~4.6 Mbps) passes while a 1080p60 (~5.5 Mbps and up, which stuttered on a
+  slower line) and the heavier ladder's 1080p30 (~5.4 Mbps) step down a level. A cam
+  with nothing under the cap takes its best as before, and the cap covers every cam
+  this extractor serves (twitch, dailymotion too). Each serve-time YouTube resolve
+  logs `resolved <id> -> <trimmed url>` at INFO, whose `itag/<n>` says which format a
+  player got; other resolves log it at DEBUG, since skyline's and others' short TTLs
+  re-resolve every minute while a cam is watched.
 - yt-dlp is also pinned to **muxed-capable player clients** (`--extractor-args
   youtube:player_client=mweb,web_embedded`). We hand the player ONE url, so the
   resolve needs YouTube's muxed live ladder (itags 91-96); a client serving
@@ -414,7 +565,8 @@ The app is two phases, decoupled by a catalogue snapshot:
   cams, mostly "from the web" YouTube ones. Cam pages carry NO per-cam category — it
   lives only in which category page lists the cam, so `SkylineSource` reads the
   `/en/categories.html` index → each category page for `cam -> category` (unlisted ->
-  "Other"; listed under several -> the first in the index's order). Two embed types: own
+  "Other"; listed under several -> the first in the index's order, which is why the
+  seasonal `christmas` page, listed first, maps to no category at all). Two embed types: own
   Clappr HLS (`source: "livee.m3u8?a=<token>"`, resolved at serve-time by
   `SkylineResolver` to `hd-auth.skylinewebcams.com`) and "from the web" YouTube
   (`videoId: "…"` → watch URL, dedups via `yt:`); an offline page's JSON-LD can still
@@ -429,8 +581,10 @@ The app is two phases, decoupled by a catalogue snapshot:
   several cams), and re-fetching the page is what re-arms it. So serve-time must still
   re-resolve the page, its `Resolved.ttl_seconds` must stay under that lapse (60 → ~48s
   cached), and a discovery-time token is useless to the liveness phase minutes later —
-  which is why skyline's cam pages are deliberately fetched twice per build and that
-  cost is not a bug to optimise away.
+  which is why liveness re-fetches every skyline cam page with its own HLS each
+  refresh, whatever the page cache spared discovery, and that cost is not a bug to
+  optimise away. The cache spares skyline's discovery fetches, not that one; its daily
+  interval is the real lever.
 - camscape aggregates from many providers. The cam list is the `webcam-sitemap*.xml`
   files named in `sitemap_index.xml`: they hold exactly the cams the category pages show
   as live, leaving out each page's "Gone quiet" box. The `/showing/` index is still
@@ -463,6 +617,12 @@ The app is two phases, decoupled by a catalogue snapshot:
   whoever fetched the manifest) and both propagate into the segment URLs — a segment
   stripped of its query 404s — so `wetmet.net` is in `_PROXY_SEGMENT_HOSTS` and the
   `Resolved` carries a short TTL rather than being cached indefinitely.
+- whatsupcams/worldcams embed **in2thebeach** cams as `in2thebeach.es/callbacks/camviewer_ext2.php?id=<n>`
+  pages whose inline script starts the player with `loadWebcam('<m3u8>')`, so
+  `In2thebeachResolver` reads it. The stream is open HLS (no token, cookie or Referer)
+  but the id-to-stream mapping lives only on that page: the old direct
+  `camserver*.in2thebeach.es/streams/` paths some pages still embed answer an HTML
+  notice to switch to the camviewer, and drop as `dead-manifest`.
 - Re-probed and still unservable, so their candidates are expected `no-extractor` drops:
   **ivideon** (`open.ivideon.com/embed/v3`, WebRTC — no HLS in the embed),
   **rtsp.me** (builds the stream URL in a JS bundle at runtime; a server fetch gets only
@@ -565,7 +725,7 @@ The app is two phases, decoupled by a catalogue snapshot:
   catalogue has held it. The hour is the only bound on a token the CDN stops
   accepting, since a 403 manifest never reaches the resolver. A failed re-fetch keeps
   the token in hand until it is 23h old, retrying after a minute (a failure with no
-  usable token is held a minute too, so a build's concurrent resolves don't each wait
+  usable token is held a minute too, so a refresh's concurrent resolves don't each wait
   on a dead endpoint). `predisc_key` strips `wmsAuthSign`, so another source's tokened
   copy merges with the bare cam. Child/segment URLs carry a
   per-manifest-fetch Nimble session → `video-auth1.iol.pt` in `_PROXY_SEGMENT_HOSTS`. The
@@ -590,9 +750,12 @@ The app is two phases, decoupled by a catalogue snapshot:
   but not sufficient — with the plain `Fetcher` discovery is a flat 403 and 0 cams — so the
   source is built with `impersonate=True` (`_source_fetcher("cxtvlive", impersonate=True)`
   in `app._build_sources`), fetching through the browser-fingerprint curl_cffi path shared with
-  wildlife-trusts. The `HostPacer` (429/503 only) does not back off on the
-  403, so a gated build just burns every fetch fast — a sudden `Nx http-403
+  wildlife-trusts. The `HostPacer` (429/503 and failed connects only) does not back
+  off on the 403, so a gated build just burns every fetch fast — a sudden `Nx http-403
   www.cxtvlive.com` on the source line is this gate, not a code fault.
+  The index endpoints have also answered 200 during refreshes and parsed to no cams,
+  while the same call by hand lists ~800; an index answer that lists nothing logs a
+  WARNING with its size and first bytes, so the next one says what it was.
 - resortcams.com (~100 US-Southeast cams): WP sitemap → pages with an **open** Wowza HLS
   (`stream.resortcams.com`) in static HTML; fully tokenless chain, plain `DirectHls`, no
   host-list entries. Pages with no static player yield nothing and drop.
@@ -631,17 +794,28 @@ The app is two phases, decoupled by a catalogue snapshot:
   does the relay's 2-call session dance (`ses.api?cmd=init` → `cmd=open`); the gate is the
   **`document=` query param, not Referer/Origin headers** — plain resolver fetch works.
   Filter `media != "LIVE"` / non-`/hls-live/` sources: those are canned media-library loops
-  ("ROLL"), not cameras. Relay host rotates per open and the Wowza session is minted for
+  ("ROLL"), not cameras. Init's `outputs` already carry `media` and `formats`, so a loop
+  or a cam without `M3U8` (some serve only stills or MJPEG, and an open for M3U8 404s) is
+  rejected before the open, naming why. An init 404 is a cam the relay no longer knows:
+  the site's own player gets the same 404. Relay host rotates per open and the Wowza session is minted for
   whoever fetches the manifest (the wetmet shape) → short TTL (180s) + `ozolio.com` in
   `_PROXY_SEGMENT_HOSTS`.
 
-- whatsupcams.com (~1450 Adriatic cams): Yoast `webcams-sitemap*.xml` → cam pages (the
-  JSON-LD `embedUrl`'s `/wgt/<id>/` is the cam id — the snapshot thumbnails also carry
-  ids but include the "nearby cams" strip's, so never anchor on those) → per-id
+- whatsupcams.com (~1450 Adriatic cams): Yoast `webcams-sitemap*.xml` → its `/en/` cam
+  pages (the sitemaps list every cam again in six other languages, and the English set
+  holds every cam the others do). A whatsupcams cam's page embeds
+  `services.whatsupcams.com/wgt/<id>` (the snapshot thumbnails also carry ids but
+  include the "nearby cams" strip's, so never anchor on those) → per-id
   `cdn-api/streams/<id>` JSON whose `hls.url` is a **stable, tokenless, open** m3u8
   (`DirectHls`, `hls:` key; no Referer/session anywhere — verified to the segment).
-  The cdn-0NN host varies per cam, so the API call is the only id→URL mapping. The
-  tempting `/cdn-api/streams/` list endpoint returns a random sample — unusable.
+  The cdn-0NN host varies per cam, so the API call is the only id→URL mapping; the
+  site's own player calls the same endpoint. A `404 No stream found` there is a retired
+  cam, its page left up (about 1 page in 8). The tempting `/cdn-api/streams/` list
+  endpoint returns a random sample — unusable. About a quarter of the pages carry
+  another provider's player instead (mostly YouTube, then direct m3u8, ipcamlive,
+  feratel): the standard ladder reads it from the player widget only (`_player`, up to
+  the next Elementor widget), since the description below can link a YouTube channel or
+  embed a promo that isn't the cam.
 - viewsurf.com (~1000 French cams): the sitemap is the index AND the category seam
   (`/univers/<slug>/vue/<id>-…`; a cam repeats once per univers → fetched once per id,
   its first listing's univers its category; unknown slugs log once and pass through
@@ -707,17 +881,92 @@ The app is two phases, decoupled by a catalogue snapshot:
   on its stream page (`webcams.windy.com/webcams/stream/<id>`: ~170-byte stub = not
   live, else a static wrapper with ONE entity-encoded iframe = the original provider's
   embed, ~85% servable by existing extractors and dedup-keyed by the shared predisc
-  rules). One build can't probe 65k pages politely, so `WindySource` keeps state
-  across rebuilds (sources live for the process lifetime) and spends a ~9k-request
-  budget per build: known-live re-probed first, the rest in rotating slices — coverage
-  RAMPS over ~2 days and resets after a restart; growing counts are normal, not an
-  outage. The API is internal and unversioned: if windy gates it, the per-source
-  stats/status seam is what will say so.
+  rules). One refresh can't scan and probe 65k pages politely, so windy is on the page
+  cache with the grid scan as its index: the scan is stored as `page` rows with each
+  cam's `listed_title`, and read again only once `page_index.due_at` passes (outside
+  the page budget); the stream pages are the pages, an off-air stub an empty record,
+  fetched up to a 3000 budget per refresh (every 2h, so ~36k stream pages a day).
+  Coverage RAMPS over the first days and carries across a restart; growing counts are
+  normal, not an outage. A complete scan is due again in 7 days and drops the cams it
+  no longer lists, in the same transaction that stamps it read. One that fell short (a
+  failed list call, or more list calls than its ceiling allows: every grid point's first
+  page is read regardless, and the WARNING says how many calls a complete scan needed)
+  WARNs, adds its cams to the stored index and is due again in a day: a pacer breaker
+  tripping mid-scan must not leave windy on a partial index for a week, nor a lasting
+  shortfall rescan every refresh. A scan
+  listing under half the stored index is short the same way until the second scan in
+  a row, the cache's index-loss rule counted in scans (`page_index.shrunk_reads`, since
+  the refreshes between scans reuse the index). A scan the store can't save is held
+  in memory until due, so a failing store doesn't rescan the grid every refresh. The
+  API is internal and unversioned: if windy gates it, the per-source stats/status seam
+  is what will say so.
+
+**The store** (`store.py`) is a SQLite file at the hard-coded `/data/webcam-aggregator.db`
+holding only re-derivable data, so losing it costs a cold start, never correctness
+(the one thing a cold start can't rebuild is which id a merged cam was served under,
+so those may change once). The log is copied beside it, to a rotating
+`/data/webcam-aggregator.log` (`app.log_to_file`, 10 MB × 5 kept), because a
+recreated container loses its Docker log; the same lines as the container log
+(stderr) at the same `LOG_LEVEL`. It doesn't depend on the store: it opens whenever
+the file can, and a file that can't open logs a WARNING and leaves the container log
+as the only one. A write that fails later logs one WARNING and one INFO when it
+heals (`app._LogFile`), never the stdlib's traceback per line, which on a full disk
+would bury the container log.
+Rules that must survive refactors:
+
+- `store` owns every connection, pragma and transaction; nothing else imports
+  `sqlite3` (`tests/sqlite_owner_test.py` fails if one does). Other modules write SQL through its helpers: `Store.write(label, fn)` runs
+  `fn` in one `BEGIN IMMEDIATE` transaction on the single write connection, behind a
+  lock held for the whole transaction, and on a SQLite error rolls back, logs a WARNING
+  and returns False so the caller carries on in memory (a value SQLite can't encode,
+  such as a lone surrogate, counts as a SQLite error). A failed write marks the store
+  `failing` (/health's `store`, which turns `healthy` false) until a write under the
+  same key commits (a source's page writes and refresh save share its name), so one
+  source's good saves can't hide another's failures; every
+  later write is still attempted, so it heals with no restart. `Store.read` opens a fresh
+  `query_only` connection per call. `autocommit=True` everywhere, never `False` (it
+  makes `BEGIN IMMEDIATE` impossible, no-ops `foreign_keys=ON` and pins read
+  snapshots).
+- No transaction spans a network fetch: fetch, then write.
+- Page records commit as each page is taken, index rows when the index is read and
+  evictions after liveness, through a source's own `PageCache` handle (its rows only);
+  none of it reaches the playlist until that source's refresh is accepted. Its writes
+  are `quiet=True` and keyed by the source, as the refresh save is: a failing store
+  logs the first page write's error and then one count per refresh, not a WARNING per
+  page, and the source's next good refresh save clears its `failing`.
+- Playback never reads it: `/stream` reads `LiveCatalogue` and `ResolveCache` only.
+  The merge runs before the save, so a save that fails or raises can't hold it back.
+- The schema is `store_migrations.MIGRATIONS`, append-only steps (step i is its i-th
+  entry) against `PRAGMA user_version`, all run in one transaction at startup. Never
+  edit a released step: a self-hoster's DB may sit at any earlier version. `store_test`
+  builds every earlier version from the steps and upgrades it, so a new step is
+  covered without a test.
+- `open_store` never fails startup. A store it can't use logs a WARNING saying why and
+  the app runs **storeless**: a throwaway temp-file DB, same code and pragmas,
+  discarded at exit (`app.stop_on_sigterm` deletes it, since a killed process runs no
+  finalisers, and each new storeless store sweeps up the directories of dead ones,
+  told apart by an `flock` the kernel drops with its process, touching only real
+  directories it owns, since the temp dir may be shared; not `:memory:`, which
+  WAL can't share across connections). Storeless turns `healthy` false. The
+  reasons: SQLite below 3.51.3 (its WAL-reset corruption bug); a directory or file the
+  process can't write (the WARNING prints `chown` with the process's real uid:gid,
+  says to mount a directory when nothing is mounted at /data, or names a read-only
+  mount, where chown can't help); a
+  `user_version` above `len(MIGRATIONS)`, a rolled-back image, whose file is left
+  byte-identical so re-upgrading picks it back up; `journal_mode=WAL` not answering
+  `wal` (SQLite keeps the old mode rather than raising); or any other open error.
+- A **corrupt** DB is replaced, not run storeless: one that fails to open
+  (`SQLITE_CORRUPT`/`SQLITE_NOTADB`) or whose `quick_check` returns anything but a
+  lone `ok` (it reports damage as rows rather than raising) has its db, `-wal` and
+  `-shm` renamed with a `.corrupt-<time>` suffix and a fresh store starts. The
+  version and damage checks run on a **read-only** connection before the write one
+  opens: a writer's close deletes the `-wal` and `-shm`, which are the evidence.
 
 **Security model:** every outbound fetch is validated by `fetch._validate_ip`
 (rejects non-http(s) and private/loopback/link-local/reserved IPs, and says which),
 an 8 MB cap, and **per-hop redirect re-validation** in the `requests` `Fetcher`; proxied `/m` and `/s`
-URLs are HMAC-signed (`signing.py`) so only server-emitted URLs are fetched.
+URLs are HMAC-signed with their stream id (`signing.py`) so only server-emitted URLs are fetched,
+each under the cam it was issued for.
 Titles and categories are scraped text, so `render_playlist` neutralises line breaks and
 `"` before writing `#EXTINF` — a newline in a title would otherwise inject a playlist line.
 **DNS-rebinding TOCTOU is now closed in-app** (no firewall needed): the `Fetcher`
@@ -757,8 +1006,9 @@ the request URI and `HttpError.__str__` (which IS its `__repr__`) prints that UR
 `log.exception` on any Data API failure writes `YOUTUBE_API_KEY` to disk (a traceback
 ends in `str(exc)`). Never `log.exception` a googleapiclient error, and never `%s` one raw:
 log `type(exc).__name__` plus `logging_redaction.scrub(str(exc))`. `RedactingFilter`
-(installed on the root **handler** in `main()`, because a logger's filters only see
-records logged directly on it and every module uses a child logger) is the backstop,
+(installed on each root **handler**, the container log's in `main()` and the log file's in
+`log_to_file`, because a logger's filters only see records logged directly on it and
+every module uses a child logger; a new handler needs its own) is the backstop,
 not the primary defence — fix the call site too.
 
 **Tests:** files are `*_test.py` (the `name-tests-test` hook rejects `test_*.py`).
@@ -825,10 +1075,11 @@ by blocking `git commit` when the branch checked out where the commit runs (a wo
 included) is `main`, `master` or `next`.
 The hook script lives at `.claude/hooks/block-commit-to-main.sh`.
 
-`.claude/settings.json` also carries two **non-blocking** editing reminders: editing
+`.claude/settings.json` also carries three **non-blocking** editing reminders: editing
 `pyproject.toml` recalls the dependency-version rule (check latest, pin new,
 never auto-bump existing); editing a `src/webcam_aggregator/*.py` module recalls to
-add/update the matching `*_test.py`.
+add/update the matching `*_test.py`; editing a scraper in `sources/` recalls the
+`record_version` bump (see the page cache under *Add a source*).
 
 ## Conventional Commit Format
 
@@ -935,7 +1186,7 @@ Pre-commit hooks enforced:
 - **markdownlint-cli2** - Markdown formatting (CHANGELOG.md excluded)
 - **hadolint** - Dockerfile linting
 - **conventional-pre-commit** - Commit message validation (strict mode with forced scopes)
-- **check-python-version** - Custom validation that .python-version matches Dockerfile, docker-compose.yml, pyrightconfig.json, and pyproject.toml's `requires-python`
+- **check-python-version** - Custom validation that .python-version matches Dockerfile, docker-compose.yml, pyrightconfig.json, and pyproject.toml's `requires-python`, and that docker-compose.yml's images use the Dockerfile's Alpine release
 - **uv-lock** - fails the commit when `uv.lock` no longer matches `pyproject.toml`
 - **check-hadolint-pin** - hadolint's pinned `entry:` image tag must match its `rev:` (Dependabot bumps only the `rev:`)
 - **basedpyright** - Python type checking (stricter pyright fork with pylance features)
@@ -967,7 +1218,9 @@ This project enforces Python version consistency:
 
 - `.python-version` - Source of truth (currently 3.15)
 - `Dockerfile` - `ARG RUNTIME_IMAGE` default must use `dhi.io/python:{version}-alpine{alpine}`
-- `docker-compose.yml` - `RUNTIME_IMAGE` build arg must use `python:{version}-slim`
+- `docker-compose.yml` - `RUNTIME_IMAGE` build arg must use `python:{version}-alpine{alpine}`
+  on the Dockerfile's Alpine release (its SQLite must meet the store's 3.51.3 floor,
+  which is why it is Alpine)
 - `pyrightconfig.json` - Must have `pythonVersion` matching .python-version
 - `pyproject.toml` - `requires-python` must be `=={version}.*`
 - Pre-commit hook validates synchronization automatically
@@ -977,7 +1230,7 @@ This project enforces Python version consistency:
 
 1. Update `.python-version` file
 2. Update `Dockerfile` `ARG RUNTIME_IMAGE` and `ARG BUILD_IMAGE` defaults to match
-   (an alpine-only bump is just this step)
+   (an alpine-only bump is just this step and the next)
 3. Update `docker-compose.yml` `RUNTIME_IMAGE` and `BUILD_IMAGE` args to match
 4. Update `pyrightconfig.json` pythonVersion to match
 5. Update `pyproject.toml` `requires-python` to match, then run `uv lock` (the

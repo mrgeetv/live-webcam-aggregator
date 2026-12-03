@@ -73,7 +73,7 @@ class BeachcamResolver:
             body = self._fetch(_TOKEN_API).strip()
         except ValueError as exc:
             msg = f"beachcam: token fetch failed ({exc})"
-            raise ValueError(msg) from None
+            raise type(exc)(msg) from None
         if not _TOKEN_SHAPE.match(body):
             msg = "beachcam: matrix returned no token"
             raise ValueError(msg)

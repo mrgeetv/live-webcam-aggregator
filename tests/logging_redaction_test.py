@@ -147,6 +147,26 @@ def test_filter_on_handler_covers_child_loggers() -> None:
     assert "key=REDACTED" in out
 
 
+def test_filter_redacts_a_traceback() -> None:
+    buf = io.StringIO()
+    handler = logging.StreamHandler(buf)
+    handler.addFilter(RedactingFilter())
+    log = logging.getLogger("webcam-aggregator-tracebacktest")
+    log.addHandler(handler)
+    log.propagate = False
+    try:
+        raise _leaky_http_error()
+    except HttpError:
+        log.exception("search failed")
+    finally:
+        log.removeHandler(handler)
+        handler.close()
+    out = buf.getvalue()
+    assert _FAKE_KEY not in out
+    assert "key=REDACTED" in out
+    assert "Traceback" in out
+
+
 def test_describe_error_trims_a_quoted_url_as_loggable_does() -> None:
     """An error can quote a googlevideo URL, or one with userinfo.
 

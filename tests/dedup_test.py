@@ -1,5 +1,7 @@
-from webcam_aggregator.dedup import dedupe
-from webcam_aggregator.models import Candidate
+from dataclasses import replace
+
+from webcam_aggregator.dedup import assign_ids, dedupe
+from webcam_aggregator.models import Candidate, stable_id
 
 
 def _c(
@@ -160,3 +162,62 @@ def test_ranked_copies_settle_before_meeting_other_sources() -> None:
     camscape = _c("camscape", "yt:A", page="cs", cat="Animals", title="Owl cam")
     for copies in ([camscape, *wt], [camscape, *reversed(wt)], [*wt, camscape]):
         assert dedupe(copies)[0].title == "Barn owls"
+
+
+def test_a_merged_cam_keeps_its_id_when_the_copy_it_came_from_leaves() -> None:
+    worldcams = _c("worldcams", "yt:AAA", page="https://worldcams/a")
+    youtube = _c("youtube-api", "yt:AAA", page="https://youtube/a")
+    both = [youtube, worldcams]
+    ids, aliases = assign_ids(both, dedupe(both), {})
+
+    alone = [youtube]
+    assert assign_ids(alone, dedupe(alone), aliases)[0] == ids
+
+
+def test_a_new_cam_takes_its_merged_copy_id() -> None:
+    cams = [_c("explore", "hls:x", page="https://explore/x")]
+    assert assign_ids(cams, dedupe(cams), {})[0] == [stable_id(cams[0])]
+
+
+def test_a_cam_split_in_two_leaves_the_id_with_the_copy_it_came_from() -> None:
+    a = _c("worldcams", "yt:AAA", page="https://worldcams/a")
+    b = _c("youtube-api", "yt:AAA", page="https://youtube/a")
+    _, aliases = assign_ids([a, b], dedupe([a, b]), {})
+    (served,) = set(aliases.values())
+
+    b_alone = replace(b, predisc_key="yt:BBB")
+    split = [b_alone, a]
+    ids = assign_ids(split, dedupe(split), aliases)[0]
+    origin = a if stable_id(a) == served else b_alone
+    other = b_alone if origin is a else a
+    assert dict(zip([c.source for c in dedupe(split)], ids, strict=True)) == {
+        origin.source: served,
+        other.source: stable_id(other),
+    }
+
+
+def test_two_cams_never_share_an_id() -> None:
+    a = _c("youtube-api", "yt:AAA", page="https://youtube/a")
+    x = _c("worldcams", "yt:AAA", page="https://worldcams/x")
+    _, aliases = assign_ids([a, x], dedupe([a, x]), {})
+    _, aliases = assign_ids([a], dedupe([a]), aliases)
+
+    x_moved = replace(x, predisc_key="yt:XXX")
+    both = [a, x_moved]
+    ids = assign_ids(both, dedupe(both), aliases)[0]
+    assert len(set(ids)) == 2
+
+
+def test_a_cam_keeps_its_page_id_across_a_broadcast_restart() -> None:
+    youtube = _c("youtube-api", "yt:OLD", page="https://youtube/old")
+    page = _c("worldcams", "yt:OLD", page="https://worldcams/a")
+    _, aliases = assign_ids([youtube, page], dedupe([youtube, page]), {})
+    (served,) = set(aliases.values())
+    assert served == stable_id(page)
+
+    # youtube-api finds the new broadcast a refresh before worldcams does
+    new = _c("youtube-api", "yt:NEW", page="https://youtube/new")
+    _, aliases = assign_ids([new, page], dedupe([new, page]), aliases)
+    moved = replace(page, predisc_key="yt:NEW")
+    ids = assign_ids([new, moved], dedupe([new, moved]), aliases)[0]
+    assert ids == [served]

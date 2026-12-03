@@ -37,6 +37,7 @@ _ID_PARAMS = {
     "alias": "ipcamlive.com",  # player.php?alias=<alias>
     "uid": "wetmet.net",  # widgets/stream/frame.php?uid=<id>
     "uuid": "joada.net",  # viewsurf's embeded.html?uuid=<id>
+    "id": "in2thebeach.es",  # callbacks/camviewer_ext2.php?id=<n>
 }
 
 
@@ -69,12 +70,12 @@ def trim_url(url: str, *, keep_ids: bool = True) -> str:
 
 
 def _googlevideo_path(path: str) -> str:
-    """Cut a googlevideo path to its route and video id.
+    """Cut a googlevideo path to its route, video id and format.
 
     After the route the path is key/value pairs carrying the playback credentials
-    (`ip/<our egress IP>`, `sig/…`), so of those only `id/<video>.<n>` is kept, whatever
-    their order. A route other than a manifest's or `videoplayback` keeps nothing but
-    the id.
+    (`ip/<our egress IP>`, `sig/…`), so of those only `id/<video>.<n>` and the format,
+    `itag/<n>`, are kept, whatever their order. A route other than a manifest's or
+    `videoplayback` keeps nothing but those.
     """
     segs = path.split("/")
     if segs[1:3] == ["api", "manifest"]:
@@ -83,9 +84,10 @@ def _googlevideo_path(path: str) -> str:
         kept = segs[:2]
     else:
         kept = [""]
-    if "id" in segs[len(kept) :]:
-        i = segs.index("id", len(kept))
-        kept += segs[i : i + 2]
+    for key in ("id", "itag"):
+        if key in segs[len(kept) :]:
+            i = segs.index(key, len(kept))
+            kept += segs[i : i + 2]
     return "/".join(kept) or "/"
 
 
@@ -123,8 +125,11 @@ def _scrub_arg(value: object) -> object:
     return cleaned if cleaned != text else value
 
 
+_TRACEBACK = logging.Formatter()
+
+
 class RedactingFilter(logging.Filter):
-    """Strip credential query params from a record's message and its args.
+    """Strip credential query params from a record's message, args and traceback.
 
     Attach to the root HANDLER, not to a logger: a logger's filters only see records
     logged directly on it, and every module here uses a child logger
@@ -140,4 +145,9 @@ class RedactingFilter(logging.Filter):
             record.args = tuple(_scrub_arg(a) for a in args)
         elif isinstance(args, dict):
             record.args = {k: _scrub_arg(v) for k, v in args.items()}
+        if record.exc_info and not record.exc_text:
+            # A Formatter reuses exc_text rather than formatting the exception again.
+            record.exc_text = _TRACEBACK.formatException(record.exc_info)
+        if record.exc_text:
+            record.exc_text = scrub(record.exc_text)
         return True

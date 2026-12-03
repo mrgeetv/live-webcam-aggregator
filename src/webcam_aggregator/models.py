@@ -73,3 +73,8 @@ NO_EXTRACTOR = "no-extractor"  # no registry rule matches — a gap to fill
 RESOLVE_FAILED = "resolve-failed"  # an extractor ran and failed
 DEAD_MANIFEST = "dead-manifest"  # resolved, but the HLS manifest is dead/not HLS
 YT_OFFLINE = "yt-offline"  # the YouTube Data API says it is not live
+UNREACHABLE = "unreachable"  # no answer from a fetch (`fetch.NO_ANSWER`) or the API
+
+
+class UnansweredError(ValueError):
+    """A resolver fetch got no answer, so it says nothing about the cam."""

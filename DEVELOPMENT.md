@@ -26,6 +26,10 @@ cp .env.example .env
 Docker Compose is recommended for local development as it rebuilds from source:
 
 ```bash
+# The store's directory, writable by the container's user (see README "Persistent
+# data"). Without the chown, Docker creates it root-owned and the app runs storeless.
+mkdir -p data && sudo chown 65532:65532 data
+
 # Start the service
 docker compose up -d
 
@@ -49,15 +53,18 @@ Configure these in your `.env` file or pass directly to docker-compose.
 
 | Variable | Default | Description |
 | -------- | ------- | ----------- |
-| `CATALOGUE_INTERVAL_HOURS` | `6` | Hours between catalogue refresh cycles |
+| `DATA_DIR` | `./data` | **Compose only** (not in `environment:`): the host directory mounted at `/data` for the store and the log file |
 | `EXCLUDE_CATEGORIES` | (none) | Comma-separated categories to drop across all sources (case-insensitive) |
 | `LOG_LEVEL` | `INFO` | Logging verbosity: `DEBUG`, `INFO`, `WARNING`, `ERROR` |
-| `MAX_PARALLEL_SOURCES` | `4` | How many sources discover + liveness-check at once (min 1); total build concurrency ≈ this × `SCRAPE_WORKERS` |
+| `MAX_PARALLEL_SOURCES` | `4` | How many source refreshes (discover + liveness) run at once (min 1); total concurrency ≈ this × `SCRAPE_WORKERS` |
 | `PROXY_YOUTUBE` | `false` | `true` proxies YouTube through the server (survives the ~6h token expiry, trims DVR to the live edge); `false` (default) redirects players direct to YouTube (lower latency, stops at token expiry; a player retrying a stream that failed gets a freshly resolved one) |
 | `PUBLIC_BASE_URL` | `http://localhost:8000` | Base URL used in playlist and manifest links |
-| `SCRAPE_WORKERS` | `min(16, cpu×4)` | Per-source concurrency for scraping + liveness; sources also run in parallel, so build-peak concurrency ≈ this × the number running at once. A host answering 429/503 is backed off adaptively (see *Per-host pacing*), so the effective rate to that host can drop below what this implies |
+| `SCRAPE_WORKERS` | `min(16, cpu×4)` | Per-source concurrency for scraping + liveness; refreshes also run in parallel, so peak concurrency ≈ this × the number running at once. A host answering 429/503, or refusing connections, is backed off adaptively (see *Per-host pacing*), so the effective rate to that host can drop below what this implies |
+| `SOURCE_BUDGET` | (none) | `name=pages,…` caps on a page-scraping source's fresh cam-page fetches per refresh (its `budget`, uncapped by default except windy's 3000); an unknown name, a source off the page cache, or a bad value warns and that source keeps its default |
+| `SOURCE_INTERVAL_HOURS` | per source | `name=hours,…` overrides of each source's refresh interval (its `interval_hours`); an unknown name or bad value warns and that source keeps its default |
 | `SEARCH_QUERY` | built-in webcam query | YouTube search terms (`\|`=OR, space=AND, `-`=exclude) |
 | `YOUTUBE_API_KEY` | (required) | YouTube Data API v3 key |
+| `YOUTUBE_BITRATE_CAP` | `true` | `true` makes yt-dlp prefer an HLS format of at most ~4.7 Mbps (a light 1080p30; a 1080p60 or a heavy ~5.4 Mbps 1080p30 steps down a level), falling back to the best HLS; `false` always takes the best. Covers every yt-dlp cam: YouTube, Twitch, Dailymotion |
 
 ### Using the Run Script
 
@@ -77,7 +84,7 @@ This project uses [Docker Hardened Images](https://www.docker.com/blog/docker-ha
 
 ### Local Development
 
-Local development uses standard Python images (no authentication required). The `docker-compose.yml` overrides the Dockerfile defaults to use `python:3.15-slim`:
+Local development uses standard Python images (no authentication required). The `docker-compose.yml` overrides the Dockerfile defaults to use `python:3.15-alpine3.24`, Alpine like the DHI images: the local image's SQLite must be at least 3.51.3, the store's floor, or the app runs storeless:
 
 ```bash
 docker compose up -d
@@ -170,9 +177,9 @@ the merge. Test files are named `*_test.py` (enforced by the `name-tests-test` h
 ```text
 live-webcam-aggregator/
 ├── src/
-│   └── webcam_aggregator/      # v2 application package
+│   └── webcam_aggregator/      # application package
 │       ├── __main__.py         # Entry point (python -m webcam_aggregator)
-│       ├── app.py              # App wiring and main loop
+│       ├── app.py              # App wiring, /health and the HTTP handler
 │       ├── config.py           # Environment variable config
 │       ├── models.py           # Data contracts and stream models
 │       ├── fetch.py            # HTTP fetch: SSRF guard, per-host pacing, stats, browser-fingerprint transport
@@ -180,10 +187,12 @@ live-webcam-aggregator/
 │       ├── registry.py         # Extractor registry
 │       ├── dedup.py            # Deduplication and field merge
 │       ├── categories.py       # Category taxonomy mapping
-│       ├── catalogue.py        # Catalogue builder and liveness validation
+│       ├── catalogue.py        # Refresh scheduler, liveness verdicts, empty-guard, merge
 │       ├── cache.py            # Resolve cache (TTL, LRU, negative caching)
 │       ├── serving.py          # Playlist render, manifest gate + manifest/segment proxy
 │       ├── signing.py          # HMAC signing of proxied manifest/segment URLs
+│       ├── store.py            # SQLite store: connections, transactions, migrations
+│       ├── store_migrations.py # The store's schema, as append-only migration steps
 │       ├── extractors/         # Stream URL extractors
 │       │   ├── ytdlp.py        # yt-dlp extractor
 │       │   ├── direct_hls.py   # Direct HLS link extractor
@@ -193,11 +202,13 @@ live-webcam-aggregator/
 │       │   ├── ipcamlive.py    # IPCamLive extractor
 │       │   ├── earthcam.py     # EarthCam extractor (page -> HLS)
 │       │   ├── hdontap.py      # HDOnTap extractor (cam page player-data -> tokened HLS)
+│       │   ├── in2thebeach.py  # in2thebeach camviewer page -> open HLS
 │       │   ├── ozolio.py       # Ozolio extractor (relay session API -> Wowza HLS)
 │       │   ├── skyline.py      # SkylineWebcams extractor (cam page -> hd-auth HLS)
 │       │   ├── viewsurf.py     # Viewsurf extractor (joada embed uuid -> HLS)
 │       │   └── wetmet.py       # WetMet widget frame -> signed Wowza HLS
 │       └── sources/            # Stream discovery sources
+│           ├── base.py         # Source protocol, extraction ladder, the HtmlScraperSource crawl
 │           ├── youtube_api.py  # YouTube Data API v3 source
 │           ├── worldcams.py    # worldcams.tv scraper source
 │           ├── cxtvlive.py     # CXTV Live scraper source
@@ -212,6 +223,7 @@ live-webcam-aggregator/
 │           ├── livefromiceland.py  # Live from Iceland scraper source (ipcamlive embeds)
 │           ├── livespotting.py # livespotting.tv player-API source (direct HLS)
 │           ├── ozolio.py       # Ozolio scraper source (sitemap -> explore-page targets)
+│           ├── page_cache.py   # Discovery cache: page records, selection, budget, guards
 │           ├── resortcams.py   # ResortCams scraper source (sitemap -> direct HLS)
 │           ├── shareju.py      # Share-Ju (its-i.com) JSON-LD index -> Japanese YouTube lives
 │           ├── skyline.py      # SkylineWebcams sitemap -> cam pages (own HLS / YouTube)
@@ -259,8 +271,8 @@ Available levels: `DEBUG`, `INFO`, `WARNING`, `ERROR`
 ### Catalogue & resolve logging
 
 **`INFO` is enough to diagnose a failing source** — `DEBUG` is for writing extractors,
-not for incidents. Each rebuild logs one line per source carrying the fetch outcome and
-the drop breakdown:
+not for incidents. Each source logs one line when its refresh ends, carrying the fetch
+outcome and the drop breakdown:
 
 ```text
 skyline: 1668 kept / 2566 discovered — dropped 898 (612x dead-manifest, 210x resolve-failed)
@@ -268,16 +280,28 @@ skyline: no extractor for 76 candidate(s) — top hosts: 40x rtsp.me, 20x ivideo
 skyline: top resolve failures — 214x yt-dlp failed: ERROR: [youtube] Sign in to confirm you're not a bot
 ```
 
-A source that comes back empty says **why**, at `WARNING`, in one of two shapes:
+A source that comes back empty says **why**, at `WARNING`, in one of these shapes:
 
 ```text
 skyline: 0 kept / 0 discovered — 12 fetched, 0 ok (12x http-403 www.skylinewebcams.com)
+camscape: 0 kept / 0 discovered — 2 fetched, 0 ok (2x timeout www.camscape.com): no connection (an IP block, or the site down?)
 skyline: 0 kept / 0 discovered — 12 fetched ok but extracted 0 URLs (site layout changed, or a soft block returning 200?)
+cxtvlive: 0 kept / 0 discovered — 44 fetched, 42 failed: 42x http-403 www.cxtvlive.com; the 2 ok extracted 0 URLs (site layout changed, or a soft block returning 200?)
 ```
 
-The second is the one a pure failure counter can't see: a Cloudflare/consent
-interstitial is an HTTP 200, so "0 failed" would be true and completely misleading.
-It also covers a site redesign. Fetch outcomes are counted **per source** (each source
+The second is a site that never answered: every fetch timed out or was refused at
+the connection, which from one host looks the same whether the site dropped our IP or
+is down; fetch it from another network to tell. The last two are what a pure failure
+counter can't see: a Cloudflare/consent interstitial is an HTTP 200, so "0 failed"
+would be true and completely misleading. They also cover a site redesign. cxtvlive,
+whose index has come back empty during refreshes for no known reason, also says what
+each index answer held when it listed no cams:
+
+```text
+cxtvlive: sitemap answered but listed no cams: 4922 bytes, starting '<!DOCTYPE html>...'
+```
+
+Fetch outcomes are counted **per source** (each source
 has its own `Fetcher`), because a fully blocked source makes very few requests — skyline
 manages a dozen — so a global "top failing hosts" view would rank it below healthy sources'
 routine dead-cam probes. Outcome labels: `ok`, `http-<status>`, `timeout`, `conn-error`,
@@ -288,7 +312,7 @@ request — the host's backoff breaker is open, or the wait would exceed ~30s; s
 
 Each source also carries a coarse `status` (`ok` / `degraded` / `dead`). A **change**
 logs one line, so `grep WARNING` reads as an incident timeline rather than the same
-line every 6h — and a source at zero warns **every** cycle it stays there:
+line every refresh — and a source at zero warns on **every** refresh it stays there:
 
 ```text
 skyline: ok -> dead (0 kept, was 1668)
@@ -301,25 +325,161 @@ extractor ran and failed), `dead-manifest` (resolved, but the manifest, or a mas
 playlist's first variant, is dead, isn't HLS, or is an *empty* playlist — an expired
 CDN token typically answers 200 with a well-formed HLS document listing no segments,
 so content is checked, not the header; a variant that fails to fetch counts as dead
-only on a 404, 410 or 500)
-and `yt-offline` (the YouTube Data API says it isn't live — a spike across every source
-at once means a Data API problem, not a cam problem).
+only on a 404, 410 or 500), `unreachable` (a fetch got no answer: a timeout, a
+refused connection, DNS, the pacer's backoff, or a 429, 502, 503 or 504; it says
+nothing about the cam) and `yt-offline` (the YouTube Data API says it isn't live).
+
+A failed YouTube Data API live check (a dead connection after its one retry, or the
+day's quota gone) logs `youtube live_ids failed` at `WARNING`. Its YouTube cams count
+as `unreachable` on the source's line and in `/health`, so the failure shows at once,
+but each source keeps serving the YouTube cams its last refresh held, for that one
+refresh, and says so at `INFO`. A second failed check in a row stops serving them, at
+`WARNING`. A spike across every source at once means a Data API problem, not a cam
+problem. If the YouTube client can't be built at startup, no video is asked about and
+every YouTube cam drops as `unreachable`.
+
+```text
+youtube live_ids failed; 5309 video(s) not asked about — HttpError: <HttpError 403 ...>
+tomarigi: 0 kept / 5309 discovered — dropped 5309 (5309x unreachable)
+tomarigi: the YouTube live check couldn't ask, so serving 5075 YouTube cam(s) from its last refresh
+tomarigi: the YouTube live check couldn't ask 2 refreshes in a row; 5309 YouTube cam(s) drop as unreachable
+```
+
+A Data API call that fails on its connection, as the pooled one does after the egress
+changes, is retried once on a fresh client and says so at `INFO`
+(`youtube: retrying on a fresh client after BrokenPipeError`); an API error is never
+retried.
 
 At `DEBUG` you additionally get per-request access logging (minus `/health`) and the
 per-cam detail behind those counts: the specific target URLs with no extractor, each
 failed resolve, and each dead manifest. `DEBUG` also stops CDN session tokens being
 trimmed out of the serving warnings (see *Secrets in logs* below).
 
-Live process memory (`rss_mb`), the per-source **raw** outcome of the last rebuild
-(`kept`/`discovered`/`crashed`/`status`), a `healthy` rollup (`ready` **and** no
-source crashed or returned 0 this cycle), `unhealthy_sources` and
-`last_build_seconds` are exposed on the `/health` endpoint. The payload is
+After every refresh the catalogue is re-merged from each source's latest kept cams,
+logging `catalogue merged: <N> entries` at `INFO`.
+
+At startup one `INFO` line says what the store restored and when each restored source
+refreshes next (until then it serves its stored cams and logs nothing); a source whose
+stored set is more than twice its interval old is not served and refreshes first:
+
+```text
+store: loaded explore (due now), skyline (due in 21.3h); over age, so starting as new: windy
+```
+
+A scraper whose refresh a restart cut short keeps the pages it had fetched, so its next
+refresh's page-cache line (see *Page cache*) counts them as not due.
+
+On a first start it says `store: nothing stored yet`.
+
+A store the app can't use logs one `WARNING` saying why, and the app runs
+storeless (nothing survives a restart; everything else works):
+
+```text
+store: can't use /data/webcam-aggregator.db: it isn't writable by this process (uid 65532, gid 65532: on the host, run `chown -R 65532:65532` on the directory mounted at /data, then restart); running storeless, so nothing learned survives a restart
+store: can't use /data/webcam-aggregator.db: it was written by a newer release; left untouched; running storeless, so nothing learned survives a restart
+store: can't use /data/webcam-aggregator.db: SQLite 3.46.1 is older than 3.51.3, which can corrupt a WAL database; running storeless, so nothing learned survives a restart
+```
+
+The others name a filesystem that won't do WAL, or any other open error. A corrupt
+DB is not storeless: it is renamed aside with its `-wal` and `-shm` (a
+`.corrupt-<time>` suffix, named in the `WARNING`) and a fresh store starts. A store
+whose directory isn't a mount logs a `WARNING` that it lives in the container layer.
+
+A save that fails at runtime (a full disk, an I/O error, a read-only remount) rolls
+that refresh's transaction back and the refresh carries on in memory. Every save is
+still attempted, so a failing store logs one `WARNING` per source refresh, naming the
+SQLite error, and `/health` reports `store: failing` (which makes `healthy` false).
+Each source stays failing until its own next save succeeds (another source saving
+says nothing about it); once none is, both clear, with an `INFO` line and no restart:
+
+```text
+store: explore's refresh not saved, carrying on in memory — OperationalError (SQLITE_FULL): database or disk is full
+store: writing again
+```
+
+A scraper's page records fail the same way, but only the first failure logs its own
+`WARNING`; the rest are counted once per refresh:
+`store: 1650 of skyline's page-record writes not saved, carrying on in memory`. They
+share the source's failing state with its refresh save, so the next save that
+succeeds clears both.
+
+Live process memory (`rss_mb`), each source's **raw** last-refresh outcome
+(`kept`/`discovered`/`crashed`/`status`) and refresh times
+(`last_refresh_at`/`last_refresh_seconds`/`interval_hours`), a `healthy` rollup
+(`ready` — every source has refreshed once — **and** no source crashed, returned 0
+or is `overdue`, i.e. last refreshed over twice its interval ago, **and** the store
+is `ok`, not `failing` or `storeless`), `unhealthy_sources` and `store` are exposed on
+the `/health` endpoint. The payload is
 deliberately WHAT-only — the per-host/per-reason detail above lives on the log
 lines. The per-source counts stay raw even when the empty-guard is still serving a
-failed source's last good set, so a failure surfaces immediately. See the
+failed source's kept set, so a failure surfaces immediately. See the
 *Monitoring* section in the README for the payload shape and the state table.
 
+### Page cache
+
+A scraper fetches only the cam pages that are new, due (a record serves for 3.5–7
+days), evicted (a reused record whose cam failed liveness as `dead-manifest` or
+`resolve-failed`) or made by an older `record_version`; the rest serve from their
+records. A reused page whose cams are all `yt-offline` is due again within a day. So
+after the first refresh a source's `fetched` counts are a fraction of its page count,
+and that's normal. Each refresh says where its pages went at `INFO` (pages over the
+budget wait for a later refresh; an early stop, below, adds its count), and windy
+says whether it rescanned its grid or reused the stored index:
+
+```text
+skyline: 6000 pages listed — 412 fetched, 5588 not due, 0 due but over budget
+windy: stored index of 41230 cams; rescan due in 4.2 days
+```
+
+Guards stop a block emptying the records, each logging a `WARNING` on the source:
+
+```text
+skyline: 12 fetched pages came back empty while no page showed cams; a soft block? keeping their records
+skyline: stopped fetching after 20 pages, most of the last 20 refused (18x http-403, 2x timeout; blocked?); 2400 pages not fetched serve their records, if any
+skyline: the last 5 fresh fetches were all refused (blocked?)
+skyline: index lists 300 pages, under half the 6000 it listed before; keeping the records of the pages it left out
+skyline: index has listed under half its pages 2 refreshes in a row; dropping the records of the 5700 pages it left out
+skyline: liveness would evict 900 of 1600 reused page records at once; a probe-side outage? keeping them
+windy: grid scan had 3 failed list calls; dropping none, rescan in a day
+windy: grid scan needed 14200 list calls, over its ceiling of 12000; dropping none, rescan in a day
+windy: grid scan listed 900 cams, under half the 41230 stored; dropping none, rescan in a day
+windy: grid scan listed under half its stored cams 2 scans in a row; dropping the 40330 cams it no longer lists
+```
+
+A failed page fetch keeps the page's old record and is retried first next refresh;
+after three failures in a row it waits as a fresh record would (a day, for a page that
+never had one). A failed extra hop (such as whatsupcams' stream API) counts the same,
+except a 404 or 410, which says that embed is gone. A 404 or 410 on the page itself
+empties its record at once; an empty 200 does only while other pages still show cams,
+and a page that had cams must answer empty twice. An index that failed to fetch in
+part drops no records.
+
 ### Playback failures
+
+Every YouTube resolve on the serve path logs, at `INFO`, what the player is handed,
+trimmed as in *Secrets in logs* (other cams' resolves log at `DEBUG`, since many
+re-resolve every minute while watched). The `itag/<n>` names the format: 95 is
+720p30, 96 is 1080p30, 300 is 720p60 and 301 is 1080p60 (see `YOUTUBE_BITRATE_CAP`):
+
+```text
+resolved 352558519e936196 -> https://manifest.googlevideo.com/api/manifest/hls_playlist/id/oT7SngrdgGE.1/itag/300
+```
+
+A cached resolve that goes bad is resolved afresh, on any cam, and says so at
+`INFO`. A proxied cam's manifest failing at `/stream` is retried once on a fresh
+resolve before the player is refused; a child playlist failing mid-play gets the
+player's next open a fresh one; and a redirected cam (YouTube, an mp4, a passthrough
+host), whose upstream the server never sees, gets one when its player comes back
+within two minutes, unless it asked to carry on part way into a file. A cam resolved
+in the last 30 seconds is not resolved again, so a dead upstream costs one resolve a
+window, not one per player retry, and a cam that keeps failing waits twice as long
+for each further one, up to 10 minutes, until it has been quiet for two:
+
+```text
+manifest failed, re-resolving: 1f0c2a9b3d4e5f60
+child playlist failed, re-resolving: 1f0c2a9b3d4e5f60
+player retry, re-resolving: 352558519e936196
+```
 
 A player request the server refuses, or answers with an upstream error, logs one
 `WARNING` naming the stream id, the cam's target or the upstream URL (trimmed as in
@@ -395,32 +555,36 @@ re-selecting the cam fixes it. Under a leash that only buys another short play.
 
 Every build-side fetcher (the source scrapers, the liveness resolver, the manifest
 probe) shares one reactive per-host pacer. It does nothing until a host answers
-**429/503**; from then on requests to that host are spaced (halving the rate per
+**429/503**, or stops taking connections (a connect that is refused or never
+completes: connects time out after 5s, inside the 20s read timeout; a failed connect
+counts only if the host has answered nothing since the last one, so one that drops
+a few still serves the rest); from then on requests to that host are spaced (halving the rate per
 consecutive shedding episode) and retries are gated past a growing cooldown window,
 so a rate-limited fetch usually **succeeds on its retry** instead of firing straight
 back into the burst and losing the cam. Sustained shedding escalates: once a wait
 would exceed ~30s, requests fail fast with the `host-backoff` outcome rather than
 queueing, and at the breaker threshold everything fails fast except one probe per
-decay period — so a hard-blocked site costs the build minutes, not hours, at the
-price of that source mostly sitting the cycle out (the empty-guard then serves its
-last good set). A scrape-phase `host-backoff` appears on that source's own log
+decay period — so a hard-blocked site costs a refresh minutes, not hours, at the
+price of that source mostly sitting the refresh out (the empty-guard then serves its
+kept set). A scrape-phase `host-backoff` appears on that source's own log
 line; a resolver/probe one on the cross-source `liveness` line. Serve-time
 fetchers (player manifest/segment traffic and on-play resolves) are deliberately
 unpaced — a build-inflicted cooldown must never stall playback.
 
-Per cycle, each backoff episode logs at `DEBUG`; a breaker trip, or an oversized
-`Retry-After` being honoured, logs a `WARNING`; and the rebuild logs one aggregate
-line per liveness fetcher with failures plus one for pacing:
+Each backoff episode logs at `DEBUG`; a breaker trip, or an oversized `Retry-After`
+being honoured, logs a `WARNING`. The liveness fetchers and the pacer serve every
+source's refreshes, so they summarise on an hourly timer instead: one aggregate line
+per liveness fetcher with failures plus one for pacing, each covering the last hour:
 
 ```text
-liveness resolver: 2518 fetched, 1 failed: 1x http-404 www.skylinewebcams.com
-pacing: 39x www.skylinewebcams.com (310s backoff)
+last hour: liveness resolver: 2518 fetched, 1 failed: 1x http-404 www.skylinewebcams.com
+last hour: pacing: 39x www.skylinewebcams.com (310s backoff)
 ```
 
 Because a recovered retry still counts as `ok` in the fetch outcomes (and a 503
 whose retry was then refused records `host-backoff`, not `http-503`), the `pacing`
 counters — not the `http-503` counts — are the honest measure of how much a host is
-shedding: a rate-limited build shows near-zero failed fetches but non-zero
+shedding: a rate-limited hour shows near-zero failed fetches but non-zero
 `penalties`, exactly as above.
 
 ### Secrets in logs
@@ -429,13 +593,15 @@ shedding: a rate-limited build shows near-zero failed fetches but non-zero
 key in the request URI and `HttpError.__str__` prints that URI, so `log.exception` on a
 Data API failure writes the key to disk (a traceback ends in `str(exc)`). Log
 `type(exc).__name__` plus `logging_redaction.scrub(str(exc))` instead;
-`RedactingFilter` on the root handler is the backstop, not the primary defence.
+`RedactingFilter` on each root handler (the container log's and the log file's) is the
+backstop, not the primary defence.
 
 Third-party CDN tokens are treated differently: `serving.loggable()` trims resolved
 upstream URLs to `scheme://host/path` at `INFO`, keeping only the query params that
 name a cam, each on its own site (YouTube's `v=`, feratel's `cam=`, ipcamlive's
-`alias=`, wetmet's `uid=`, viewsurf's `uuid=`); a googlevideo URL carries its token
-and our egress IP in the path, so that is cut to the route and video id. At `DEBUG`
+`alias=`, wetmet's `uid=`, viewsurf's `uuid=`, in2thebeach's `id=`); a googlevideo URL carries its token
+and our egress IP in the path, so that is cut to the route, video id and format
+(`itag/<n>`). At `DEBUG`
 it keeps the full URL,
 where the token is usually the thing you're debugging. The same rule covers the
 aggregated `top resolve failures` details: any URL an extractor error quotes has its
@@ -453,16 +619,21 @@ the title makes it `Travel & Events`; only titles with no signal at all stay `Ot
 never touches a cam that already has a real or `Unmapped` category.
 
 Suspect config logs a `WARNING` at startup rather than failing silently: a non-numeric
-`CATALOGUE_INTERVAL_HOURS`/`SCRAPE_WORKERS`/`MAX_PARALLEL_SOURCES`, a
-non-`true`/`false` `PROXY_YOUTUBE`, an
+`SCRAPE_WORKERS`/`MAX_PARALLEL_SOURCES`, a bad entry or unknown source name in
+`SOURCE_INTERVAL_HOURS` or `SOURCE_BUDGET`, a non-`true`/`false` `PROXY_YOUTUBE` or
+`YOUTUBE_BITRATE_CAP`, an
 unknown `LOG_LEVEL`, a `localhost` `PUBLIC_BASE_URL` (unreachable by remote players),
-or an unknown name in `EXCLUDE_CATEGORIES`.
+an unknown name in `EXCLUDE_CATEGORIES`, or a `CATALOGUE_INTERVAL_HOURS` that is still
+set (it no longer does anything).
 
-Memory peaks **during** the catalogue build: sources run concurrently (up to
-`MAX_PARALLEL_SOURCES` at once, each fetching + liveness-checking its site with
-`SCRAPE_WORKERS` threads), then it settles back once the playlist is built. The build
-is the high-water mark, not a leak — peak concurrency is ~`MAX_PARALLEL_SOURCES` ×
-`SCRAPE_WORKERS`. Lower `SCRAPE_WORKERS` to reduce that peak.
+Memory peaks **while big sources refresh together**: up to `MAX_PARALLEL_SOURCES`
+refreshes run at once, each fetching + liveness-checking its site with
+`SCRAPE_WORKERS` threads, and it settles back as they finish. A scraper's first
+refresh (or one after its records were lost) fetches every page; later ones fetch only
+the new and due pages, though each still holds its page records in memory while it
+runs. That is the high-water
+mark, not a leak — peak concurrency is ~`MAX_PARALLEL_SOURCES` × `SCRAPE_WORKERS`.
+Lower `SCRAPE_WORKERS` to reduce that peak.
 
 ### Viewing Debug Logs
 
@@ -473,6 +644,18 @@ docker compose down && docker compose up -d
 # View logs
 docker compose logs -f
 ```
+
+The same lines go to `webcam-aggregator.log` in the data directory (rotated at 10 MB,
+five older files kept as `.log.1`–`.log.5`), which outlives a recreated container,
+so the refreshes before the last `docker compose up --build` are still there:
+
+```bash
+tail -F data/webcam-aggregator.log    # -F: follows the name across a rotation
+grep WARNING data/webcam-aggregator.log*
+```
+
+A `DEBUG` run's full upstream URLs, CDN tokens included, stay in that file until they
+rotate out.
 
 ## Making Changes
 

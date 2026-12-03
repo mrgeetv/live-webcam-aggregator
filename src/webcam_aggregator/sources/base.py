@@ -6,16 +6,20 @@ import html as htmllib
 import re
 from abc import ABC, abstractmethod
 from dataclasses import replace
+from datetime import UTC, datetime
 from html.entities import html5
 from typing import TYPE_CHECKING, Protocol
 from urllib.parse import unquote, urljoin, urlsplit
 
-from webcam_aggregator.fetch import FetcherProtocol, thread_imap
+from webcam_aggregator.fetch import OK
 from webcam_aggregator.hosts import on_host
 from webcam_aggregator.models import Candidate
+from webcam_aggregator.sources.page_cache import PageCache, Step, StepFetch
 
 if TYPE_CHECKING:
-    from collections.abc import Iterable, Iterator
+    from collections.abc import Collection, Iterable, Iterator
+
+    from webcam_aggregator.fetch import FetcherProtocol
 
 # `embed/videoseries?list=` (a playlist) and `embed/live_stream?channel=` (a channel's
 # current live) are 11 characters long, exactly like a video id: the lookahead keeps
@@ -79,6 +83,10 @@ class Source(Protocol):
     """A cam source: a `name` and a `discover()` that yields its candidates."""
 
     name: str
+    # Hours between this source's refreshes, unless SOURCE_INTERVAL_HOURS overrides
+    # it. Set it from what the site costs and how fast its cams change: a single-call
+    # feed can run hourly, a crawl of thousands of pages daily.
+    interval_hours: float
 
     def discover(self) -> Iterable[Candidate]:
         """Yield this source's candidate cams."""
@@ -159,7 +167,7 @@ def predisc_key(target: str) -> str | None:
 # Every title, and any other text read out of a page, goes through decode_entities:
 # a source calls it as it reads the text, before stripping a site-name suffix or
 # checking the title against its geo (both compare text, and `&#8211;` is not `–`),
-# and the build calls it again on every title as candidates leave their source, for
+# and each refresh calls it again on every title as candidates leave their source, for
 # text a source passed straight through (Data API snippets, JSON feeds). So it must
 # be safe on text that is already decoded: only a numeric reference or an exact
 # `name;` entity is decoded, because html.unescape alone reads the legacy names HTML
@@ -167,6 +175,7 @@ def predisc_key(target: str) -> str | None:
 # "Hot¬cold". The cost of decoding twice: a name whose real text is entity syntax
 # (`&amp;`) shows its decoded form, which a cam name all but never is.
 _CHAR_REF = re.compile(r"&(?:#[0-9]+|#[xX][0-9a-fA-F]+|[A-Za-z][A-Za-z0-9]*);")
+_LONE_SURROGATE = re.compile("[\ud800-\udfff]")
 
 
 def _decode_ref(m: re.Match[str]) -> str:
@@ -177,8 +186,12 @@ def _decode_ref(m: re.Match[str]) -> str:
 
 
 def decode_entities(text: str) -> str:
-    """`text` with its HTML character references decoded; see _CHAR_REF."""
-    return _CHAR_REF.sub(_decode_ref, text)
+    """`text` with its HTML character references decoded; see _CHAR_REF.
+
+    A lone surrogate (what a JSON surrogate escape on its own decodes to) becomes
+    U+FFFD, since neither the playlist's UTF-8 nor SQLite can encode it.
+    """
+    return _LONE_SURROGATE.sub("\ufffd", _CHAR_REF.sub(_decode_ref, text))
 
 
 def _norm(s: str) -> str:
@@ -228,6 +241,20 @@ def with_location(title: str, page_url: str, *, drop: str = "") -> str:
     return with_location_parts(title, _location_parts(page_url), drop=drop)
 
 
+def _canonical_target(target: str) -> str:
+    """Return one target per feratel cam, however its embed is shaped.
+
+    Every source's copy of a cam then shares one liveness verdict (keyed on the
+    target), and the feratel source's own `?cam=<id>` form is the one that resolves.
+    """
+    parts = urlsplit(target)
+    if on_host(target, "feratel.com") and parts.path.startswith("/webtv"):
+        cam = _CAM_PARAM.search(parts.query)
+        if cam:
+            return f"https://webtv.feratel.com/webtv/?cam={cam.group(1)}"
+    return target
+
+
 def extract_candidates(html: str, *, page_url: str, source: str) -> Iterator[Candidate]:
     """Yield the stream candidates embedded in a cam page's HTML.
 
@@ -274,7 +301,7 @@ def extract_candidates(html: str, *, page_url: str, source: str) -> Iterator[Can
         # iframes with paths). Resolve against the page rather than dropping them: a
         # relative player path is perfectly usable once absolute, and a target with no
         # host is useless to every extractor and unattributable in the diagnostics.
-        target = urljoin(page_url, raw_target)
+        target = _canonical_target(urljoin(page_url, raw_target))
         if _not_a_stream(target) or target in seen:
             continue
         seen.add(target)
@@ -289,6 +316,42 @@ def extract_candidates(html: str, *, page_url: str, source: str) -> Iterator[Can
         )
 
 
+# A sitemap's <url> entry: its body stops at the next <url> or </url>, so an unclosed
+# entry costs one span, not a rescan of the rest of the sitemap.
+_SITEMAP_URL = re.compile(r"<url>((?:[^<]|<(?!/?url>))*+)</url>")
+_SITEMAP_LOC = re.compile(r"<loc>([^<]+)</loc>")
+_SITEMAP_LASTMOD = re.compile(r"<lastmod>([^<]+)</lastmod>")
+
+
+def _seconds(stamp: str) -> int | None:
+    try:
+        when = datetime.fromisoformat(stamp.strip())
+    except ValueError:
+        return None
+    return int((when if when.tzinfo else when.replace(tzinfo=UTC)).timestamp())
+
+
+def sitemap_lastmods(xml: str) -> dict[str, int | None]:
+    """Map each `<loc>` in a sitemap to its `<lastmod>` in unix seconds, or None."""
+    out: dict[str, int | None] = {}
+    for entry in _SITEMAP_URL.finditer(xml):
+        loc = _SITEMAP_LOC.search(entry.group(1))
+        if loc:
+            mod = _SITEMAP_LASTMOD.search(entry.group(1))
+            out[loc.group(1).strip()] = _seconds(mod.group(1)) if mod else None
+    return out
+
+
+def newest(a: int | None, b: int | None) -> int | None:
+    """Return the later of two `<lastmod>`s, for a page a sitemap lists twice."""
+    return b if a is None else a if b is None else max(a, b)
+
+
+# The version of what the base's own parsing yields (the extraction ladder, the
+# page step); with each source's `record_version`, it says which records are stale.
+RECORD_VERSION = 1
+
+
 class HtmlScraperSource[Ctx](ABC):
     """Shared crawl loop for HTML scraper sources.
 
@@ -297,22 +360,45 @@ class HtmlScraperSource[Ctx](ABC):
     crawl: each worker runs one page's whole step (fetch, `_page_meta`,
     `_candidates` with any extra hop it makes, titles), so the stream carries cams
     rather than page bodies, and a second hop runs as concurrently as the first. The
-    hooks therefore run on worker threads and must not mutate the source; per-build
+    hooks therefore run on worker threads and must not mutate the source; per-refresh
     state is built in `_page_urls`, before the workers start. `Ctx` is whatever
     per-page state a source precomputes once (e.g. a stream-id -> name map) and reuses
     across that page's candidates in `_title_for`.
     """
 
     name: str
-    _fetch: FetcherProtocol
+    interval_hours: float
+    # Fresh page fetches per refresh, None for no cap; SOURCE_BUDGET overrides it.
+    budget: int | None = None
+    # How long a page record serves before the page is due again (each record is due
+    # after a random 50-100% of it, so a big crawl spreads over the days).
+    max_age_days: float = 7
+    # Bump when a change alters what this source's pages yield (cams, titles,
+    # categories, targets, keys), so its page records are fetched afresh.
+    record_version: int = 1
+    _fetch: StepFetch
+    _pages: PageCache
 
-    def __init__(self, fetch: FetcherProtocol) -> None:
-        """Take the `fetch` used to crawl the site."""
-        self._fetch = fetch
+    def __init__(
+        self, fetch: FetcherProtocol, *, pages: PageCache | None = None
+    ) -> None:
+        """Take the `fetch` used to crawl the site, and the store's `pages` for it.
+
+        With no `pages`, every page is fetched every refresh.
+        """
+        self._fetch = StepFetch(fetch)
+        self._pages = pages if pages is not None else PageCache(None, self.name)
+        if self._pages.source != self.name:
+            msg = f"{self.name} given {self._pages.source}'s page records"
+            raise ValueError(msg)
 
     @abstractmethod
-    def _page_urls(self) -> list[str]:
-        """Return the cam detail-page URLs to scrape (from a sitemap, a listing...)."""
+    def _page_urls(self) -> list[str] | dict[str, int | None]:
+        """Return the cam detail-page URLs to scrape (from a sitemap, a listing...).
+
+        A dict maps each URL to its sitemap `<lastmod>` (see `sitemap_lastmods`), so a
+        page changed since its record was made is fetched again.
+        """
 
     @abstractmethod
     def _page_meta(self, html: str, url: str) -> tuple[str | None, Ctx]:
@@ -328,6 +414,16 @@ class HtmlScraperSource[Ctx](ABC):
     ) -> str:
         """Display title for one candidate, given its page's category + context."""
 
+    def _listed(self, cam: Candidate) -> Candidate:
+        """Apply what this refresh's index says about a cam's page to the cam.
+
+        Runs on every cam as it leaves the crawl, fetched afresh or from its page
+        record, so a category, name or place the index gives is never frozen into a
+        record: `_page_meta` and `_title_for` say only what the page itself says.
+        Defaults to the cam unchanged.
+        """
+        return cam
+
     def _candidates(self, html: str, url: str) -> Iterable[Candidate]:
         """Extract the candidates from one page.
 
@@ -338,22 +434,48 @@ class HtmlScraperSource[Ctx](ABC):
         """
         return extract_candidates(html, page_url=url, source=self.name)
 
-    def _page_cams(self, url: str) -> list[Candidate]:
-        """Fetch one cam page and return its titled cams (none if the fetch failed)."""
-        html = self._fetch.get(url)
-        if not html:
-            return []
-        category, ctx = self._page_meta(html, url)
-        return [
-            replace(c, title=self._title_for(c, url, category, ctx), category=category)
-            for c in self._candidates(html, url)
-        ]
+    def _page_step(self, url: str) -> Step:
+        """Fetch one cam page and return its titled cams, with each fetch's outcome."""
+        with self._fetch.noting() as outcomes:
+            html = self._fetch.get(url)
+            if not html:
+                return Step([], outcomes)
+            category, ctx = self._page_meta(html, url)
+            cams = [
+                replace(
+                    c,
+                    title=self._title_for(c, url, category, ctx),
+                    category=category,
+                    target_url=_canonical_target(c.target_url),
+                )
+                for c in self._candidates(html, url)
+            ]
+        return Step(cams, outcomes)
 
     def discover(self) -> Iterator[Candidate]:
         """Crawl the cam pages concurrently and yield their cams in page order.
 
-        A stream on several pages comes out once per page; `dedup.dedupe` merges the
-        copies, as it does for every source.
+        Only the pages the page cache selects are fetched; the rest come from their
+        records. A stream on several pages comes out once per page; `dedup.dedupe`
+        merges the copies, as it does for every source.
         """
-        for cams in thread_imap(self._page_cams, self._page_urls()):
-            yield from cams
+        with self._fetch.noting_index() as outcomes:
+            urls = self._page_urls()
+        index = urls if isinstance(urls, dict) else dict.fromkeys(urls)
+        for cam in self._pages.crawl(
+            index,
+            self._page_step,
+            budget=self.budget,
+            max_age_seconds=self.max_age_days * 86400,
+            version=f"{RECORD_VERSION}.{self.record_version}",
+            complete=all(o == OK for o in outcomes),
+        ):
+            yield self._listed(cam)
+
+    def evict(self, dead: Collection[str], offline: Collection[str]) -> None:
+        """Hand the page cache the last refresh's liveness verdicts.
+
+        `dead` targets failed with an answer (`dead-manifest`, `resolve-failed`), so
+        their pages are fetched afresh; `offline` ones are YouTube cams off air.
+        """
+        self._pages.evict(dead, offline)

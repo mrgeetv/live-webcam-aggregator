@@ -2,13 +2,17 @@
 
 from __future__ import annotations
 
+import hashlib
 from dataclasses import replace
 from functools import reduce
 from typing import TYPE_CHECKING
 
 from webcam_aggregator.categories import is_mapped
+from webcam_aggregator.models import stable_id
 
 if TYPE_CHECKING:
+    from collections.abc import Mapping
+
     from webcam_aggregator.models import Candidate
 
 _CAT_RANK = {"cxtvlive": 2, "worldcams": 1, "youtube-api": 0}
@@ -59,8 +63,59 @@ def dedupe(candidates: list[Candidate]) -> list[Candidate]:
     """
     groups: dict[str, list[Candidate]] = {}
     for c in candidates:
-        groups.setdefault(c.predisc_key or f"target:{c.target_url}", []).append(c)
+        groups.setdefault(_merge_key(c), []).append(c)
     return [_fold(copies) for copies in groups.values()]
+
+
+def _merge_key(c: Candidate) -> str:
+    return c.predisc_key or f"target:{c.target_url}"
+
+
+def assign_ids(
+    candidates: list[Candidate],
+    merged: list[Candidate],
+    aliases: Mapping[str, str],
+) -> tuple[list[str], dict[str, str]]:
+    """Return the id of each `dedupe(candidates)` cam, and its copies' aliases.
+
+    `aliases` maps a copy's own `stable_id` to the id its cam was last served under.
+    A cam served under one of its present copies' own ids keeps it, the merge
+    winner's first, so a page-anchored id outlasts a broadcast's video id. Otherwise
+    it takes the id an alias names, so the id survives the copy it came from leaving
+    the merge, and failing that its winner's own id. No two cams share an id.
+    """
+    copies: dict[str, list[str]] = {}
+    for c in candidates:
+        copies.setdefault(_merge_key(c), []).append(stable_id(c))
+    groups = [(stable_id(m), copies[_merge_key(m)]) for m in merged]
+    served_as = set(aliases.values())
+    ids: list[str | None] = [None] * len(merged)
+    used: set[str] = set()
+    for i, (base, own) in enumerate(groups):
+        claim = next(
+            (a for a in (base, *own) if a in served_as and a not in used), None
+        )
+        if claim is not None:
+            ids[i] = claim
+            used.add(claim)
+    for i, (base, own) in enumerate(groups):
+        if ids[i] is None:
+            prior = [aliases[a] for a in own if a in aliases]
+            pick = next((a for a in (*prior, base, *own) if a not in used), None)
+            if pick is None:
+                pick = _fresh_id(_merge_key(merged[i]), used)
+            ids[i] = pick
+            used.add(pick)
+    served = [i for i in ids if i is not None]
+    kept = {a: cam for (_, own), cam in zip(groups, served, strict=True) for a in own}
+    return served, kept
+
+
+def _fresh_id(key: str, used: set[str]) -> str:
+    n = 0
+    while (cam := hashlib.sha256(f"{key}|{n}".encode()).hexdigest()[:16]) in used:
+        n += 1
+    return cam
 
 
 def _fold(copies: list[Candidate]) -> Candidate:

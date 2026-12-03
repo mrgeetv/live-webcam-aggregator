@@ -37,20 +37,25 @@ stream is actually played.
 | YouTube Data API | Live webcam broadcasts found by search |
 
 The same camera found on more than one source is merged into a single channel. A
-typical build lands around **11000–12000 live channels** once every source is warm
-(windy.com's share ramps up over the first couple of days of builds), varying with
-how many cams are actually up and with `EXCLUDE_CATEGORIES`.
+typical catalogue holds around **11000–12000 live channels** once every source is
+warm (windy.com's share ramps up over its first few days of refreshes), varying
+with how many cams are actually up and with `EXCLUDE_CATEGORIES`.
 
 ## How it works
 
-- **Catalogue build** (periodic): every `CATALOGUE_INTERVAL_HOURS`, each source is
-  crawled, dead streams are dropped, survivors are de-duplicated, mapped to a unified
-  category, and written into a playlist of stable internal URLs. This is the slow
-  part — expect **20–30 minutes** for a catalogue this size. It's dominated by
-  *waiting*, not work: sources are crawled concurrently, and a site that rate-limits
-  (429/503) is backed off per host, so the build's wall-clock is set by the most
-  rate-limited source. That makes it depend on your egress IP far more than on your
-  hardware, and it's why raising `SCRAPE_WORKERS` doesn't reliably speed it up.
+- **Per-source refreshes** (periodic): each source refreshes on its own interval —
+  hourly for cheap single-feed sources, daily for the big crawls (skyline, tomarigi),
+  6 hours for the rest (override with `SOURCE_INTERVAL_HOURS`). A refresh crawls the
+  source (fetching only the cam pages that are new or due) and drops its dead
+  streams; after each one the catalogue is re-merged from
+  every source's latest cams (de-duplicated, mapped to a unified category) into a
+  playlist of stable internal URLs. Up to `MAX_PARALLEL_SOURCES` refreshes run at
+  once. The big crawls take minutes to tens of minutes, and that time is dominated by
+  *waiting*, not work: a site that rate-limits (429/503) or stops taking connections is backed off per host. So it
+  depends on your egress IP far more than on your hardware, and it's why raising
+  `SCRAPE_WORKERS` doesn't reliably speed it up. What each refresh found is kept in a
+  small store under `/data`, so a restart serves the playlist at once (see
+  *Persistent data*).
 - **On-demand serving**: when a player opens a channel, the container resolves the
   stream on request and proxies the HLS manifest, refreshing expiring tokens
   transparently so long sessions keep playing. For most cams the video segments
@@ -69,14 +74,17 @@ how many cams are actually up and with `EXCLUDE_CATEGORIES`.
 
 ### Run
 
-Pull and run the published image:
+Make a directory for its data (see *Persistent data*), then pull and run the
+published image:
 
 ```bash
+mkdir -p ./data && sudo chown 65532:65532 ./data
 docker run -d --name webcams \
   -p 23457:8000 \
+  -v "$PWD/data:/data" \
   -e YOUTUBE_API_KEY=your_key_here \
   -e PUBLIC_BASE_URL=http://localhost:23457 \
-  ghcr.io/mrgeetv/live-webcam-aggregator:v2
+  ghcr.io/mrgeetv/live-webcam-aggregator:v3
 ```
 
 Or with a minimal `docker-compose.yml` (uses the published image, no build):
@@ -84,24 +92,26 @@ Or with a minimal `docker-compose.yml` (uses the published image, no build):
 ```yaml
 services:
   webcams:
-    image: ghcr.io/mrgeetv/live-webcam-aggregator:v2
+    image: ghcr.io/mrgeetv/live-webcam-aggregator:v3
     ports: ["23457:8000"]
+    volumes: ["./data:/data"]
     environment:
       YOUTUBE_API_KEY: your_key_here
       PUBLIC_BASE_URL: http://localhost:23457
     restart: unless-stopped
 ```
 
-The playlist is then available at `http://localhost:23457/playlist.m3u8`. The first
-catalogue build takes **20–30 minutes** (discovery + liveness checks across every
-source); until it's ready, `/playlist.m3u8` returns `503`.
+The playlist is then available at `http://localhost:23457/playlist.m3u8`. On the
+very first start it answers `503` until the first source has finished its first
+refresh, then grows as the others land; the full catalogue takes **20–30 minutes**.
+After that, a restart serves the stored catalogue straight away.
 
 Set `PUBLIC_BASE_URL` to the address your players actually reach; `localhost` only
-works for a player on the same machine (see *Exposing it*). These use the `:v2` major
-tag, so you get v2.x updates but never an automatic jump to a future breaking major
-(`:latest` would); see *Upgrading from v1*. The latest release's tags (`:v2`
+works for a player on the same machine (see *Exposing it*). These use the `:v3` major
+tag, so you get v3.x updates but never an automatic jump to a future breaking major
+(`:latest` would); see *Upgrading from v2*. The latest release's tags (`:v3`
 included) are rebuilt daily when a base image is republished with patches, so
-pulling `:v2` again picks them up; an older `:v2.x.y` pin is never rebuilt. `:beta`
+pulling `:v3` again picks them up; an older `:v3.x.y` pin is never rebuilt. `:beta`
 carries prereleases of the next major: breaking changes, never rebuilt, for trying it
 early. Want to build from source instead? See [DEVELOPMENT.md](DEVELOPMENT.md).
 
@@ -123,7 +133,8 @@ Notes:
   instant); other sources are near-instant.
 - There's no EPG; webcams have no schedule, so they appear as channels without a guide.
 - Each channel carries a stable `tvg-id`, so favourites stay linked to the right cam
-  across catalogue refreshes, even as the total channel count changes.
+  across catalogue refreshes and restarts, even as the total channel count changes or
+  the sources that list a cam come and go.
 - Tested with HLS/ExoPlayer-based players (e.g. TiViMate, VLC). Try one channel first
   to confirm your player + network path.
 
@@ -142,7 +153,7 @@ mapping can sit in front. The only requirement is that the front door forwards
 | ---- | ------- |
 | `/playlist.m3u8` | The channel list |
 | `/stream/<id>` | On-demand resolve + HLS manifest proxy (302 for MP4 sources) |
-| `/health` | JSON status: readiness, `healthy` rollup, per-source outcome, build duration, memory |
+| `/health` | JSON status: readiness, `healthy` rollup, per-source outcome and refresh times, the store, memory |
 
 ### Monitoring
 
@@ -156,30 +167,48 @@ alert when `$.healthy` isn't `true`.
   "streams": 3899,
   "unhealthy_sources": ["skyline"],
   "sources": {
-    "skyline": {"kept": 0, "discovered": 0, "crashed": false, "status": "dead"}
+    "skyline": {
+      "kept": 0,
+      "discovered": 0,
+      "crashed": false,
+      "status": "dead",
+      "last_refresh_at": "2026-11-26T21:04:12Z",
+      "last_refresh_seconds": 41.8,
+      "interval_hours": 24
+    }
   },
-  "last_build_seconds": 1187.3,
+  "store": "ok",
   "rss_mb": 1402.6
 }
 ```
 
 Fields:
 
-- `ready` — the first catalogue build has completed (the playlist is serveable).
-- `healthy` — `ready` **and** no source crashed or returned 0 cams on the last rebuild.
-- `unhealthy_sources` — the sources that failed this cycle (the reason `healthy` is `false`).
-- `sources.<name>` — the **raw** result of the last rebuild: `discovered` (found),
-  `kept` (passed liveness), `crashed` (`discover`/liveness threw). These stay raw even
-  when the empty-guard is still serving a failed source's last good set, so a dying
-  source surfaces immediately.
-- `sources.<name>.status` — `ok`, `degraded` (collapsed, guard serving the last good
-  set), `dead` (0 cams or crashed), or `unknown` before the first rebuild.
-- `last_build_seconds` — wall-clock duration of the last catalogue build attempt
-  (`null` until the first attempt finishes).
+- `ready` — every source has finished at least one refresh. The playlist serves
+  before that, from the first refresh to land.
+- `healthy` — `ready` **and** no source crashed, returned 0 cams on its last refresh,
+  or is overdue, **and** `store` is `ok`.
+- `unhealthy_sources` — the sources failing now (the reason `healthy` is `false`).
+- `sources.<name>` — the **raw** result of that source's last refresh: `discovered`
+  (found), `kept` (passed liveness), `crashed` (`discover`/liveness threw). These stay
+  raw even when the empty-guard is still serving a failed source's kept set, so a
+  dying source surfaces immediately.
+- `sources.<name>.status` — `ok`, `degraded` (collapsed, guard serving the kept
+  set), `dead` (0 cams or crashed), `overdue` (its last refresh finished more than
+  twice its interval ago: the scheduler isn't getting to it), or `unknown` before its
+  first refresh.
+- `sources.<name>.last_refresh_at` / `last_refresh_seconds` — when its last refresh
+  finished (UTC) and how long it took; `null` until the first one.
+- `sources.<name>.interval_hours` — how often it refreshes.
+- `store` — `ok`; `failing` while saving a source's refresh fails (a full disk, an
+  I/O error, a read-only mount), which clears once each failing source saves again,
+  with no restart; or `storeless` when startup couldn't use it (see *Persistent
+  data*). Either one makes `healthy` false. The playlist and playback carry on in all
+  three.
 
 The payload answers *what happened*; the *why* — per-host fetch outcomes, drop
 reasons, hosts with no extractor, pacing/backoff counters — is on the log lines each
-rebuild writes (see `DEVELOPMENT.md`, *Catalogue & resolve logging*), and a stream that
+refresh writes (see `DEVELOPMENT.md`, *Catalogue & resolve logging*), and a stream that
 fails to play logs which cam and why (*Playback failures*).
 
 `/health` carries operational detail, so keep it off the public internet — expose only
@@ -189,18 +218,19 @@ The states you'll see:
 
 | `ready` | `healthy` | `unhealthy_sources` | Meaning |
 | ------- | --------- | ------------------- | ------- |
-| `false` | `false` | `[]` | Cold start — first build still running, nothing served yet |
+| `false` | `false` | `[]` | Cold start — some sources haven't finished a first refresh (the playlist serves the ones that have) |
 | `true` | `true` | `[]` | All sources succeeded |
-| `true` | `false` | non-empty | Serving, but a listed source crashed or returned 0 (`crashed` tells which) |
+| `true` | `false` | non-empty | Serving, but a listed source crashed, returned 0 or is overdue (`status` tells which) |
+| `true` | `false` | `[]` | Serving, but the store isn't saving (`store: failing` or `storeless`; the log says why) |
 
-The cold-start build reads as `healthy: false`, so give the monitor a couple of retries
-to ride out normal restarts before it alerts.
+A cold start reads as `healthy: false` until the slowest source's first refresh lands,
+so give the monitor a couple of retries to ride out normal restarts before it alerts.
 
 **Basic HTTP-status monitoring** (no JSON query) is also possible via response codes:
 
 - `/health` returns **200** whenever the process is up — even mid-cold-start — so a plain
   200 check only confirms the server is alive, not readiness or source health.
-- `/playlist.m3u8` returns **503** until the first catalogue build completes, then **200**.
+- `/playlist.m3u8` returns **503** until the first source's first refresh completes, then **200**.
   An HTTP-status monitor on it catches a down process and a stuck cold start, but not
   source-level degradation (a failed source still returns a served catalogue as `200`).
 
@@ -213,23 +243,79 @@ All via environment variables (see `.env.example`):
 
 | Variable | Default | Description |
 | -------- | ------- | ----------- |
-| `CATALOGUE_INTERVAL_HOURS` | `6` | Hours between catalogue refreshes (min 1) |
+| `DATA_DIR` | `./data` | **Compose only**, read by `docker compose` itself, never by the app: the host directory the repo's `docker-compose.yml` mounts at `/data`. See *Persistent data* |
 | `EXCLUDE_CATEGORIES` | (none) | Comma-separated categories to drop, across all sources, case-insensitive. See *Filtering by category* |
 | `LOG_LEVEL` | `INFO` | `DEBUG`, `INFO`, `WARNING`, `ERROR` |
-| `MAX_PARALLEL_SOURCES` | `4` | How many sources discover + liveness-check at once (min 1). Total build concurrency ≈ this × `SCRAPE_WORKERS`; extra sources queue |
+| `MAX_PARALLEL_SOURCES` | `4` | How many source refreshes (discover + liveness) run at once (min 1). Total concurrency ≈ this × `SCRAPE_WORKERS`; due sources queue, most overdue first |
 | `PROXY_YOUTUBE` | `false` | `false` redirects players straight to YouTube (lower latency, but playback stops when YouTube's ~6h stream token expires — reselect to resume; a player retrying a stream that failed gets a freshly resolved one). `true` proxies YouTube through the server so it keeps playing past that, at a small latency cost |
 | `PUBLIC_BASE_URL` | `http://localhost:8000` | Externally-reachable base for the emitted URLs |
-| `SCRAPE_WORKERS` | `min(16, cpu×4)` | Per-source concurrency for scraping + liveness during the catalogue build (sources also run concurrently). Lower it to reduce peak build-time memory (at the cost of a slower build). A host that starts rate-limiting (429/503) is backed off adaptively per host, so the effective rate to that host can drop below what this implies |
+| `SCRAPE_WORKERS` | `min(16, cpu×4)` | Per-source concurrency for scraping + liveness during a refresh (refreshes also run concurrently). Lower it to reduce peak memory (at the cost of slower refreshes). A host that starts rate-limiting (429/503, or refusing connections) is backed off adaptively per host, so the effective rate to that host can drop below what this implies |
+| `SOURCE_BUDGET` | (none) | Cap a page-scraping source's cam-page fetches per refresh: `name=pages,…`, e.g. `cxtvlive=120`, so a site that limits requests is crawled in slices (the rest of its pages serve from their records). An unknown name, a source that doesn't scrape pages, or a bad value logs a warning and that source keeps its default (uncapped, except windy's 3000) |
+| `SOURCE_INTERVAL_HOURS` | per source | Override sources' refresh intervals: `name=hours,…`, e.g. `skyline=48,explore=0.5` (names as in `/health`). An unknown name or bad value logs a warning and that source keeps its default |
 | `SEARCH_QUERY` | built-in webcam query | YouTube search terms (`\|`=OR, space=AND, `-`=exclude) |
 | `YOUTUBE_API_KEY` | (required) | YouTube Data API v3 key |
+| `YOUTUBE_BITRATE_CAP` | `true` | YouTube cams play the best stream at or under about 4.7 Mbps, which keeps most 1080p30 cams at 1080p and steps a 1080p60 cam (or one of YouTube's heavier ~5.4 Mbps 1080p30s) down a level; a cam with nothing under that plays its best. `false` always takes the best. Twitch and Dailymotion cams share the setting |
 
 > **Resource usage:** budget **~4 GB** for the container. A catalogue of this size sits
-> under **~1 GB** between builds, and each build runs a little below that with a brief
-> spike **near 3 GB** part-way through — that spike is the high-water mark, not a leak.
+> under **~1 GB** between refreshes, and spikes **near 3 GB** when big sources refresh
+> at once — that spike is the high-water mark, not a leak.
 > Sources parse each page as it arrives rather than holding a whole site's pages, so a
 > source's memory doesn't grow with its page count. RSS does **not** fall back to a small
 > baseline afterwards. Lower `SCRAPE_WORKERS` to cap the peak. Live memory is on
 > `/health` (`rss_mb`).
+
+## Persistent data
+
+The app keeps a small SQLite store at `/data/webcam-aggregator.db`: each source's
+cams from its last refresh, the outcome of that refresh and when it ran, and for the
+sources that scrape cam pages, a record of what each page held. A page record serves
+for 3.5–7 days, so a refresh fetches only the pages that are new or due, and a page
+whose stored cam fails its liveness check (a lapsed token, a changed embed) is
+fetched afresh on the next refresh. On a
+restart it serves those at once, so players keep working and the `/stream/<id>`
+links they hold stay valid, and only the sources that are due refresh. A stored set
+older than twice its source's interval (or dated in the future, after a clock
+correction) is dropped rather than served, and that source refreshes first.
+
+- **Everything in it can be rebuilt.** Losing it costs one cold start (the 20–30
+  minutes above), never data, though a cam several sources list may come back under
+  a new channel id, so a favourite of it needs setting again. Deleting the store's
+  files (`webcam-aggregator.db*`) is a safe reset, and makes every source refresh on
+  the next start; delete the files, not the directory, which Docker would recreate
+  owned by root. It needs no
+  backup; if you take one anyway, use `sqlite3 webcam-aggregator.db ".backup copy.db"`
+  or `VACUUM INTO`, never a file copy while the app is running.
+- **The log is kept there too.** Every log line also goes to
+  `/data/webcam-aggregator.log`, rotated at 10 MB with five older files kept
+  (`.log.1` the newest), so about 60 MB at most. `docker compose logs` loses its
+  history whenever the container is recreated (every `docker compose up --build`);
+  this file doesn't. If it can't be opened, startup logs a warning and only the
+  container log carries on; if writing to it fails later (a full disk), one warning
+  says so and another when it writes again.
+- **Mount a directory, never the file.** SQLite keeps `-wal` and `-shm` files beside
+  the DB, and they must live on the same filesystem. Create the directory and give it
+  to the container's user (uid 65532) before the first start:
+  `mkdir -p /srv/webcams && sudo chown 65532:65532 /srv/webcams`. With the repo's
+  `docker-compose.yml`, set `DATA_DIR` to that path (default `./data`).
+- **Local disks only.** NFS and SMB shares are unsupported: SQLite's WAL mode needs
+  shared memory, which network filesystems don't reliably provide, and the app can't
+  detect it.
+- **Upgrades migrate it automatically**, including across several skipped releases.
+- **Rolling back is safe.** An older image that finds a store written by a newer
+  release leaves the file untouched and runs storeless; going back to the newer
+  release picks the store straight back up.
+- **A corrupt store is set aside, not deleted:** the DB and its `-wal` and `-shm` are
+  renamed with a `.corrupt-<time>` suffix, startup logs a warning, and a fresh store
+  starts in their place. Delete the renamed files once they're of no interest.
+- **Without a mount** the store lives in the container's own layer: it survives a
+  restart but not a recreate, and startup logs a warning saying so.
+- **Storeless.** When the store can't be used — the directory isn't writable by the
+  container's user (the warning prints the `chown` to run with the uid and gid the
+  app actually runs as, or says to mount a directory when none is mounted), it's a
+  read-only mount, SQLite is older than 3.51.3, or the filesystem won't do WAL —
+  startup logs a warning naming why and the app runs **storeless**: a throwaway
+  store, discarded at restart, which `/health` reports as unhealthy until the cause is
+  fixed and the container restarted. Everything else works.
 
 ## Tuning the search query
 
@@ -288,7 +374,29 @@ when a source provides no category, the title is checked for a keyword (a specie
 `harbour`, `beach`, `ski`…) or a `City, Country`-style location (→ `Travel & Events`)
 before falling back to `Other`. `Unmapped Category` is different — it flags cams whose
 source *did* give a category we don't recognise yet, so a missing mapping is visible (and
-logged at build) instead of hidden in `Other`.
+logged when its source refreshes) instead of hidden in `Other`.
+
+## Upgrading from v2
+
+v3 refreshes each source on its own schedule instead of rebuilding everything at once,
+which is a **breaking change** if you tune or monitor the refresh. A pinned `:v2` keeps
+running but gets no more updates.
+
+- **Removed:** `CATALOGUE_INTERVAL_HOURS` (it warns if still set). Each source has its
+  own interval, and `SOURCE_INTERVAL_HOURS` (`name=hours,…`) overrides any of them (see
+  *Configuration*).
+- **`/health`:** `last_build_seconds` is gone. Each source reports `last_refresh_at`,
+  `last_refresh_seconds` and `interval_hours` instead, and a source whose last refresh
+  finished more than twice its interval ago is `overdue`, which counts as unhealthy
+  (see *Monitoring*).
+- **Playlist:** it serves from the first finished refresh and grows as the others land,
+  instead of waiting for every source.
+- **New: a `/data` mount.** Mount a host directory at `/data` so a restart serves at
+  once instead of starting cold (see *Persistent data*). Without one the app still
+  runs, and says so at startup. Create the directory and `chown 65532:65532` it
+  before the first start: a directory Docker creates for the mount is owned by root,
+  the app then runs storeless, and `/health` reports `healthy: false` until it's
+  fixed.
 
 ## Upgrading from v1
 
@@ -299,13 +407,13 @@ if you track `:latest` you'll move to v2. To migrate your existing config:
 - **Set `PUBLIC_BASE_URL`** to the address your player actually reaches (see
   *Exposing it*). v1 didn't need it; v2 builds the `/stream/<id>` URLs from it, so
   leaving it unset points the playlist at `localhost` and nothing plays.
-- **Renamed:** `UPDATE_INTERVAL_HOURS` → `CATALOGUE_INTERVAL_HOURS`; and
-  `EXCLUDED_CATEGORIES` → `EXCLUDE_CATEGORIES` (note: no `D`). The v2 version filters
+- **Renamed:** `EXCLUDED_CATEGORIES` → `EXCLUDE_CATEGORIES` (note: no `D`). The v2 version filters
   **all** sources on the unified taxonomy, not YouTube's category names, so update the
   values to the v2 category names (see *Filtering by category*); old names like
   `Gaming` no longer exist (use `SEARCH_QUERY` exclusions like `-gaming` instead).
-- **Removed (silently ignored if still set):** `MAX_VIDEOS_PER_CYCLE`,
-  `CONCURRENT_EXTRACTIONS`.
+- **Removed (ignored, with a startup warning, if still set):** `MAX_VIDEOS_PER_CYCLE`,
+  `CONCURRENT_EXTRACTIONS`, and `UPDATE_INTERVAL_HOURS` — each source now refreshes on
+  its own interval, which `SOURCE_INTERVAL_HOURS` (`name=hours,…`) overrides.
 - **Unchanged:** `YOUTUBE_API_KEY`, `SEARCH_QUERY`, `LOG_LEVEL`, and the `23457:8000`
   port mapping.
 
@@ -329,7 +437,7 @@ Each image the release workflow publishes carries signed build provenance, so yo
 check that this repo's build workflow made it before running it:
 
 ```bash
-gh attestation verify oci://ghcr.io/mrgeetv/live-webcam-aggregator:v2 \
+gh attestation verify oci://ghcr.io/mrgeetv/live-webcam-aggregator:v3 \
   --repo mrgeetv/live-webcam-aggregator \
   --signer-workflow mrgeetv/live-webcam-aggregator/.github/workflows/docker-build.yml
 ```
