@@ -393,7 +393,10 @@ running but gets no more updates.
   instead of waiting for every source.
 - **New: a `/data` mount.** Mount a host directory at `/data` so a restart serves at
   once instead of starting cold (see *Persistent data*). Without one the app still
-  runs, and says so at startup.
+  runs, and says so at startup. Create the directory and `chown 65532:65532` it
+  before the first start: a directory Docker creates for the mount is owned by root,
+  the app then runs storeless, and `/health` reports `healthy: false` until it's
+  fixed.
 
 ## Upgrading from v1
 
