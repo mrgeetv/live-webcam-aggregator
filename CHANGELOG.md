@@ -2,6 +2,39 @@
 
 All notable changes to this project will be documented in this file. See [Conventional Commits](https://conventionalcommits.org) for commit guidelines.
 
+## [3.0.0](https://github.com/mrgeetv/live-webcam-aggregator/compare/v2.14.21...v3.0.0) (2026-12-03)
+
+### ⚠ BREAKING CHANGES
+
+* **scraper:** sources refresh independently instead of in one catalogue build, which changes configuration, /health and the container's mounts.
+
+Breaking:
+- CATALOGUE_INTERVAL_HOURS is removed (it logs a warning if still set). Each source has its own interval (6h by default; hourly for single-call feeds (explore, livespotting, shareju, earthcam, livefromiceland), 2h for windy; daily for big crawls such as skyline and tomarigi), and SOURCE_INTERVAL_HOURS=name=hours,... overrides any of them.
+- /health: last_build_seconds is gone. Each source reports last_refresh_at, last_refresh_seconds and interval_hours; a source whose last refresh finished over twice its interval ago is overdue and counts as unhealthy. ready now means every source has refreshed once. A new store field (ok, failing, storeless) feeds healthy: anything but ok makes it false.
+- Playlist: serves from the first finished refresh and grows as the others land, instead of waiting for every source.
+- New /data mount for the store and the log file (compose: DATA_DIR, default ./data). Create it and chown 65532:65532 before the first start, or the app runs storeless and /health stays unhealthy. Without a mount it still runs, keeping the store in the container layer.
+- The local compose build moves from python:3.15-slim to python:3.15-alpine3.24, whose SQLite meets the store's 3.51.3 floor.
+
+New:
+- SQLite store (/data/webcam-aggregator.db): each source's kept cams, refresh outcome and times, restored at startup before the HTTP server listens, so players' /stream/<id> links keep working across a restart and only due sources refresh. Migrations run automatically, including across skipped releases; a store from a newer release is left untouched (rollback is safe); a corrupt one is renamed aside and a fresh one started; a failing write rolls back, reports store: failing and heals without a restart.
+- Discovery cache: page-scraping sources re-fetch a cam page only when it is new, due (records serve 3.5-7 days), changed per the sitemap's lastmod, evicted by a failed liveness check, or from an older record version, so most refreshes fetch a fraction of a site. SOURCE_BUDGET=name=pages,... caps fresh fetches per refresh (windy defaults to 3000). Guards keep a block from emptying the records: an empty answer must repeat, an index that shrinks by half must do so twice, and a crawl stops early when most of its last 20 fetches are refused.
+- windy runs on the cache, its grid scan stored as the index and rescanned weekly, so coverage ramps up over the first days and carries across restarts.
+- The log is also written to /data/webcam-aggregator.log (10 MB x 5), so it survives a recreated container.
+- YOUTUBE_BITRATE_CAP (default true): yt-dlp cams take the best HLS format up to ~4.7 Mbps (a light 1080p30), falling back to the best available; each YouTube serve logs the format handed out.
+- A merged cam keeps its channel id when the copy it came from leaves, so favourites survive sources coming and going.
+- Any cam whose cached resolve goes bad is resolved afresh: a failed proxied manifest retries once on a fresh resolve, a failed child playlist marks the cache, and a player retrying a redirected cam gets a fresh one. Repeated failures back off.
+
+Fixes:
+- YouTube Data API: a dead pooled connection (as after an egress change) is retried once on a fresh client, and a failed live check no longer calls cams off air: each source serves its last YouTube cams for one refresh, then drops them.
+- No more zstd in Accept-Encoding: a CloudFront bot rule (beachcam) 403s it.
+- Hosts that drop connections fail fast through the pacer instead of costing the full timeout per request; each feratel cam is checked once.
+- An empty source's log line names what its fetches got, and flags one that never connected as a likely IP block; early stops judge each crawl on its own fetches.
+- whatsupcams crawls only its English pages and reads other providers' players on them; in2thebeach cams play through their camviewer page; ozolio cams that can't play are rejected from their init reply, saying why; skyline's etna page maps to Volcanoes and its christmas page to no category; a lone surrogate in a title becomes U+FFFD instead of failing the store; windy reads every grid point and sizes its scan to its ceiling; cxtvlive logs what an index answer held when it listed no cams.
+
+### Features
+
+* **scraper:** refresh each source on its own schedule, with a store that survives restarts ([#263](https://github.com/mrgeetv/live-webcam-aggregator/issues/263)) ([02dab46](https://github.com/mrgeetv/live-webcam-aggregator/commit/02dab46bed21646e873bd7a5e48e98e62b77e9ef))
+
 ## [2.14.21](https://github.com/mrgeetv/live-webcam-aggregator/compare/v2.14.20...v2.14.21) (2026-11-30)
 
 ### Bug Fixes
