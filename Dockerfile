@@ -18,7 +18,7 @@ RUN apk add --no-cache patchelf \
 
 # uv turns uv.lock into a hashed requirements list for the builder's pip.
 # Written out, not an ARG, for the same Dependabot reason as deno above.
-FROM ghcr.io/astral-sh/uv:0.13.10 AS uv_src
+FROM ghcr.io/astral-sh/uv:0.13.12 AS uv_src
 
 # Stage 1: Build dependencies
 FROM ${BUILD_IMAGE} AS builder
