@@ -2,6 +2,16 @@
 
 All notable changes to this project will be documented in this file. See [Conventional Commits](https://conventionalcommits.org) for commit guidelines.
 
+## [3.0.1](https://github.com/mrgeetv/live-webcam-aggregator/compare/v3.0.0...v3.0.1) (2026-12-04)
+
+### Bug Fixes
+
+* **deps:** bump astral-sh/uv from 0.13.10 to 0.13.12 ([#264](https://github.com/mrgeetv/live-webcam-aggregator/issues/264)) ([9e3a417](https://github.com/mrgeetv/live-webcam-aggregator/commit/9e3a41784c3fe947cb5daa797716acbcfad1f6b9))
+
+### Maintenance
+
+* **deps:** bump https://github.com/astral-sh/uv-pre-commit ([#265](https://github.com/mrgeetv/live-webcam-aggregator/issues/265)) ([d0a421f](https://github.com/mrgeetv/live-webcam-aggregator/commit/d0a421f0701ed6b61453001d0830578e40989951))
+
 ## [3.0.0](https://github.com/mrgeetv/live-webcam-aggregator/compare/v2.14.21...v3.0.0) (2026-12-03)
 
 ### ⚠ BREAKING CHANGES
