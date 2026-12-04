@@ -56,7 +56,7 @@ repos:
         entry: ghcr.io/hadolint/hadolint:v2.15.1 hadolint
 
   - repo: https://github.com/astral-sh/uv-pre-commit
-    rev: 0.13.9
+    rev: 0.13.10
     hooks:
       # Fails the commit when uv.lock no longer matches pyproject.toml.
       - id: uv-lock
