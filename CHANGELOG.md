@@ -2,6 +2,13 @@
 
 All notable changes to this project will be documented in this file. See [Conventional Commits](https://conventionalcommits.org) for commit guidelines.
 
+## [3.0.2](https://github.com/mrgeetv/live-webcam-aggregator/compare/v3.0.1...v3.0.2) (2026-12-07)
+
+### Bug Fixes
+
+* **deps:** bump the python-runtime group with 5 updates ([#267](https://github.com/mrgeetv/live-webcam-aggregator/issues/267)) ([07fdd44](https://github.com/mrgeetv/live-webcam-aggregator/commit/07fdd443a2921575bd56dfb5c90b7a84c12cd25d))
+* **deps:** bump the youtube-extraction group with 2 updates ([#266](https://github.com/mrgeetv/live-webcam-aggregator/issues/266)) ([a153f92](https://github.com/mrgeetv/live-webcam-aggregator/commit/a153f924ef1e23d2c0654da83f9f41386e4227d0))
+
 ## [3.0.1](https://github.com/mrgeetv/live-webcam-aggregator/compare/v3.0.0...v3.0.1) (2026-12-04)
 
 ### Bug Fixes
