@@ -962,7 +962,9 @@ Rules that must survive refactors:
   version and damage checks run on a **read-only** connection before the write one
   opens: a writer's close deletes the `-wal` and `-shm`, which are the evidence.
 
-**Security model:** every outbound fetch is validated by `fetch._validate_ip`
+**Security model:** `THREAT-MODEL.md` states the principals, surfaces and
+invariants that security reviews work from; a change that adds a surface or alters
+an invariant updates it in the same change. Every outbound fetch is validated by `fetch._validate_ip`
 (rejects non-http(s) and private/loopback/link-local/reserved IPs, and says which),
 an 8 MB cap, and **per-hop redirect re-validation** in the `requests` `Fetcher`; proxied `/m` and `/s`
 URLs are HMAC-signed with their stream id (`signing.py`) so only server-emitted URLs are fetched,
