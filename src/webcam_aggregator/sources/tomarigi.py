@@ -113,7 +113,9 @@ class TomarigiSource(HtmlScraperSource[str]):
             for html in thread_imap(self._fetch.get, [_SITE + p for p in todo]):
                 spots.update(_SPOT_HREF.findall(html or ""))
                 listings.update(_LISTING_HREF.findall(html or ""))
-        if listings - read or len(spots) > _MAX_SPOTS:
+                if len(spots) >= _MAX_SPOTS:
+                    break
+        if listings - read or len(spots) >= _MAX_SPOTS:
             log.warning("%s: listing walk hit its bound; cams may be missed", self.name)
         return sorted(_SITE + path for path in spots)[:_MAX_SPOTS]
 

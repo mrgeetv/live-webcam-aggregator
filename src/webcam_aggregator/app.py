@@ -108,7 +108,9 @@ if TYPE_CHECKING:
     from webcam_aggregator.sources.base import Source
 
 log = logging.getLogger("webcam-aggregator")
-_CONTROL_CHARS = {c: f"\\x{c:02x}" for c in (*range(0x20), *range(0x7F, 0xA0))}
+_CONTROL_CHARS = {c: f"\\x{c:02x}" for c in (*range(0x20), *range(0x7F, 0xA0))} | {
+    ord("\\"): "\\\\"
+}
 _HLS_CT = "application/vnd.apple.mpegurl"
 
 

@@ -1052,6 +1052,8 @@ def test_serve_segment_valid_sig_relays_result() -> None:
         ("text/html; charset=utf-8", "application/octet-stream"),
         ("image/svg+xml", "application/octet-stream"),
         ("application/xhtml+xml", "application/octet-stream"),
+        ("video/svg+xml", "application/octet-stream"),
+        ("application/vnd.apple.mpegurl", "application/vnd.apple.mpegurl"),
         ("", "application/octet-stream"),
     ],
 )

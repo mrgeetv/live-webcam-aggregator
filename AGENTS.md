@@ -979,9 +979,10 @@ read timeouts), since requests' read timeout bounds each read and a host drippin
 would otherwise hold a refresh slot or a serve thread for ever; proxied `/m` and `/s`
 URLs are HMAC-signed with their stream id (`signing.py`) so only server-emitted URLs are fetched,
 each under the cam it was issued for. A relayed `/s` body is served on our origin, so it
-keeps the upstream's type only when that is audio or video (anything else, HTML or SVG
-included, goes as `application/octet-stream`), with `nosniff`, and its `Content-Range`
-only when well formed.
+keeps the upstream's type only when no browser renders it as a page (audio, video, an
+HLS playlist, MP4, WebVTT; anything else, HTML, SVG and any `+xml` included, goes as
+`application/octet-stream`), with `nosniff`, and its `Content-Range` only when well
+formed.
 Titles and categories are scraped text, so `render_playlist` neutralises line breaks and
 `"` before writing `#EXTINF` — a newline in a title would otherwise inject a playlist line.
 **DNS-rebinding TOCTOU is now closed in-app** (no firewall needed): the `Fetcher`

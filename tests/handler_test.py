@@ -442,13 +442,13 @@ def test_the_access_log_escapes_control_characters(
     try:
         with caplog.at_level(logging.DEBUG, logger="webcam-aggregator"):
             with socket.create_connection(("127.0.0.1", port), timeout=5) as sock:
-                sock.sendall(b"GET /x\x1b[2J\x08forged HTTP/1.0\r\n\r\n")
+                sock.sendall(b"GET /x\x1b[2J\x08forged\\x0a HTTP/1.0\r\n\r\n")
                 while sock.recv(4096):
                     pass
             _raw_get(port, "/playlist.m3u8")  # ordering barrier
     finally:
         server.shutdown()
-    assert "/x\\x1b[2J\\x08forged" in caplog.text
+    assert "/x\\x1b[2J\\x08forged\\\\x0a" in caplog.text
     assert "\x1b" not in caplog.text
 
 

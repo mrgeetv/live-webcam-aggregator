@@ -26,11 +26,18 @@ log = logging.getLogger("webcam-aggregator.serving")
 _HLS_CT = "application/vnd.apple.mpegurl"
 # What /s relays as the upstream's type: a relayed body is served on our origin, so
 # anything a browser could render as a document (HTML, SVG, XML) goes as bytes.
-_MEDIA_TYPE = re.compile(r"(?:video|audio)/[a-z0-9][a-z0-9.+-]*")
+_MEDIA_TYPE = re.compile(r"(?:video|audio)/[a-z0-9][a-z0-9.-]*")  # no +xml
 _INERT_TYPES = frozenset(
-    {"application/octet-stream", "binary/octet-stream", "application/mp4", "text/vtt"}
+    {
+        "application/octet-stream",
+        "binary/octet-stream",
+        "application/mp4",
+        "text/vtt",
+        _HLS_CT,
+        "application/x-mpegurl",
+    }
 )
-_CONTENT_RANGE = re.compile(r"bytes (?:\d+-\d+|\*)/(?:\d+|\*)")
+_CONTENT_RANGE = re.compile(r"bytes (?:[0-9]+-[0-9]+|\*)/(?:[0-9]+|\*)")
 
 
 class RepeatLimiter:

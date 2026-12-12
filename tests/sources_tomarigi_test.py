@@ -257,6 +257,7 @@ def test_a_listing_walk_that_never_ends_stops_at_its_bound(
             if url == _SPOT:
                 return _page("one", "Cbp3Wg44fPo")
             fetched.append(url)
+            assert len(fetched) <= 100, "the walk did not stop"
             n = int(url.rsplit("/", 1)[1]) if url != _ASIA else 1
             return _listing(f"{_ASIA}/{n + 1}", _SPOT)
 
