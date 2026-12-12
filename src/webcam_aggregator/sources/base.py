@@ -138,17 +138,22 @@ def predisc_key(target: str) -> str | None:
     """
     t = (
         unquote(re.sub(r"^https?:.*?url=", "", target))
-        if "player?url=" in target
+        if on_host(target, "worldcams.tv") and "player?url=" in target
         else target
     )
-    m = _YT_VIDEO.search(t)
+    # a site's key only from a URL on that site, never one that merely mentions it
+    m = (
+        _YT_VIDEO.search(t)
+        if on_host(t, "youtube.com", "youtube-nocookie.com")
+        else None
+    )
     if m:
         return f"yt:{m.group(1)}"
-    for fq in _FERATEL_QUERY.finditer(t):
+    for fq in _FERATEL_QUERY.finditer(t) if on_host(t, "feratel.com") else ():
         cam = _CAM_PARAM.search(fq.group(1))
         if cam:
             return f"feratel:{cam.group(1)}"
-    if "joada.net/embeded/" in t:
+    if on_host(t, "joada.net") and "joada.net/embeded/" in t:
         uuid = _JOADA_UUID.search(t)
         if uuid:
             return f"viewsurf:{uuid.group(1)}"

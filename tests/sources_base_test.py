@@ -266,6 +266,20 @@ def test_feratel_embeds_key_on_the_cam_id() -> None:
     )
 
 
+@pytest.mark.parametrize(
+    "mention",
+    [
+        "youtube.com/watch?v=aaaaaaaaaaa",
+        "webtv.feratel.com/webtv/?cam=5751",
+        "platforms5.joada.net/embeded/embeded.html?uuid=0b1c-2d3e",
+    ],
+)
+def test_a_site_key_comes_only_from_a_url_on_that_site(mention: str) -> None:
+    """Another host's URL that merely mentions a cam keys as its own stream."""
+    target = f"https://cdn.example/live.m3u8?ref={mention}"
+    assert predisc_key(target) == f"hls:{target}"
+
+
 def test_a_wowza_token_is_not_part_of_the_predisc_key() -> None:
     bare = "https://video-auth1.iol.pt/auth-beachcam/alvor/playlist.m3u8"
     tokened = f"{bare}?wmsAuthSign=c2VydmVyX3RpbWU9MQ=="
