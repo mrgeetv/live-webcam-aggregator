@@ -968,7 +968,10 @@ Rules that must survive refactors:
 (rejects non-http(s), and every IP that isn't publicly routable, and says which: an
 `is_global` allowlist, so the shared 100.64.0.0/10 space that tailnets and cloud
 metadata sit in is refused too),
-an 8 MB cap, and **per-hop redirect re-validation** in the `requests` `Fetcher`; proxied `/m` and `/s`
+an 8 MB cap, **per-hop redirect re-validation** in the `requests` `Fetcher`, and a
+deadline on each whole exchange there (`fetch._Deadline`: the connect timeout plus four
+read timeouts), since requests' read timeout bounds each read and a host dripping bytes
+would otherwise hold a refresh slot or a serve thread for ever; proxied `/m` and `/s`
 URLs are HMAC-signed with their stream id (`signing.py`) so only server-emitted URLs are fetched,
 each under the cam it was issued for. A relayed `/s` body is served on our origin, so it
 keeps the upstream's type only when that is audio or video (anything else, HTML or SVG

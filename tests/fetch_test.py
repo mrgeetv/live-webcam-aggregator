@@ -1572,3 +1572,63 @@ def test_thread_imap_streams_in_order_without_running_ahead() -> None:
     time.sleep(0.2)  # ample time for an unbounded pool to finish all 200
     assert len(started) < 50
     assert list(results) == [i * 10 for i in range(1, 200)]
+
+
+# ---------------------------------------------------------------------------
+# A whole exchange has a deadline: a host dripping bytes can't hold a fetch
+# ---------------------------------------------------------------------------
+
+
+def _drip_server(head: bytes) -> tuple[http.server.HTTPServer, threading.Event]:
+    """Serve `head`, then one more byte every 50ms until the client goes."""
+    stop = threading.Event()
+
+    class _Handler(http.server.BaseHTTPRequestHandler):
+        def do_GET(self) -> None:
+            self.rfile.read(int(self.headers.get("Content-Length") or 0))
+            try:
+                self.wfile.write(head)
+                while not stop.wait(0.05):
+                    self.wfile.write(b"a")
+                    self.wfile.flush()
+            except OSError:
+                pass
+
+        def do_POST(self) -> None:
+            self.do_GET()
+
+        @override
+        def log_message(self, format: str, *args: object) -> None: ...
+
+    httpd = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
+    httpd.daemon_threads = True
+    threading.Thread(target=httpd.serve_forever, daemon=True).start()
+    return httpd, stop
+
+
+@pytest.mark.parametrize(
+    "head",
+    [
+        b"HTTP/1.1 200 OK\r\nX-Drip: ",  # the headers never end
+        b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n",  # nor does the body
+    ],
+    ids=["headers", "body"],
+)
+def test_a_dripping_host_times_out_on_every_kind_of_fetch(
+    monkeypatch: pytest.MonkeyPatch, head: bytes
+) -> None:
+    monkeypatch.setattr("webcam_aggregator.fetch._ip_is_unsafe", lambda _ip: False)
+    monkeypatch.setattr("webcam_aggregator.fetch.CONNECT_TIMEOUT", 0.2)
+    monkeypatch.setattr("webcam_aggregator.fetch.SEGMENT_TIMEOUT", 0.3)
+    httpd, stop = _drip_server(head)
+    url = f"http://127.0.0.1:{httpd.server_address[1]}/"
+    f = Fetcher(delay=0.0, retries=1)
+    try:
+        start = time.monotonic()
+        assert f.get_with_outcome(url, 0.3) == (None, "timeout")
+        assert f.post_with_outcome(url, {"a": "b"}, timeout=0.3) == (None, "timeout")
+        assert f.get_segment(url) == (None, "timeout")
+        assert time.monotonic() - start < 15
+    finally:
+        stop.set()
+        httpd.shutdown()

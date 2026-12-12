@@ -14,7 +14,7 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from http import HTTPStatus
 from http.cookiejar import DefaultCookiePolicy
-from typing import TYPE_CHECKING, Literal, Protocol
+from typing import TYPE_CHECKING, Any, Literal, Protocol, Self, final, override
 from urllib.parse import urlencode, urljoin, urlsplit
 
 import requests
@@ -24,12 +24,16 @@ from curl_cffi.const import CurlECode, CurlOpt
 from curl_cffi.curl import CURL_WRITEFUNC_ERROR
 from requests.adapters import HTTPAdapter
 from requests.structures import CaseInsensitiveDict
+from urllib3.connection import HTTPConnection, HTTPSConnection
+from urllib3.connectionpool import HTTPConnectionPool, HTTPSConnectionPool
 from urllib3.exceptions import NameResolutionError, NewConnectionError
 
 from webcam_aggregator.hosts import on_host
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Generator, Iterator
+
+    from urllib3.response import HTTPResponse
 
 log = logging.getLogger("webcam-aggregator.fetch")
 
@@ -43,6 +47,7 @@ MANIFEST_MAX_BYTES = (
     32 * 1024 * 1024
 )  # 32 MB — DVR HLS playlists carry a huge back-catalogue
 SEGMENT_MAX_BYTES = 16 * 1024 * 1024  # 16 MB ceiling for a proxied media segment
+SEGMENT_TIMEOUT = 20.0
 _MAX_REDIRECTS = 5
 
 
@@ -285,6 +290,107 @@ class _PinDNS:
         m: dict[str, str] | None = getattr(_pin, "map", None)
         if m is not None:
             m.pop(_pin_key(self._host), None)
+
+
+# --- whole-exchange deadline ----------------------------------------------------
+# requests' read timeout bounds each socket read, so a host dripping a byte inside
+# every read timeout would hold a fetch for ever, headers or body. Each request names
+# its connection to the deadline open on its thread, which shuts the socket once the
+# exchange outlives it. It names the socket as it starts reading the response, since
+# the connection drops its own reference when the response is read until close.
+# curl_cffi bounds the whole transfer itself.
+_EXCHANGE_READS = 4  # read timeouts a whole exchange may take, after its connect
+_exchange = threading.local()
+
+
+class _Deadline:
+    """Refuse the requests exchange on this thread as a timeout past `seconds`."""
+
+    _seconds: float
+    _host: str
+    _sock: socket.socket | None
+    _expired: bool
+    _lock: threading.Lock
+    _timer: threading.Timer
+
+    def __init__(self, read_timeout: float, host: str) -> None:
+        self._seconds = CONNECT_TIMEOUT + _EXCHANGE_READS * read_timeout
+        self._host = host
+        self._sock = None
+        self._expired = False
+        self._lock = threading.Lock()
+        self._timer = threading.Timer(self._seconds, self._expire)
+        self._timer.daemon = True
+
+    def track(self, sock: socket.socket | None) -> None:
+        with self._lock:
+            self._sock = sock
+
+    def _expire(self) -> None:
+        with self._lock:
+            self._expired = True
+            if self._sock is not None:
+                with contextlib.suppress(OSError):
+                    # the plain socket's shutdown, under TLS too: it wakes a read
+                    socket.socket.shutdown(self._sock, socket.SHUT_RDWR)
+
+    def __enter__(self) -> Self:
+        _exchange.deadline = self
+        self._timer.start()
+        return self
+
+    def __exit__(self, *_exc: object) -> None:
+        self._timer.cancel()
+        _exchange.deadline = None
+        with self._lock:
+            self._sock = None
+            expired = self._expired
+        if expired:  # whatever the read made of the shut socket, even a clean EOF
+            raise _FetchError(TIMEOUT, host=self._host)
+
+
+def _track(sock: socket.socket | None) -> None:
+    deadline: _Deadline | None = getattr(_exchange, "deadline", None)
+    if deadline is not None:
+        deadline.track(sock)
+
+
+class _TrackedHTTPConnection(HTTPConnection):
+    @override
+    def getresponse(self) -> HTTPResponse:
+        _track(self.sock)
+        return super().getresponse()
+
+
+class _TrackedHTTPSConnection(HTTPSConnection):
+    @override
+    def getresponse(self) -> HTTPResponse:
+        _track(self.sock)
+        return super().getresponse()
+
+
+# urllib3 types ConnectionCls as its connection protocols, which its own classes
+# don't satisfy under pyright
+@final
+class _TrackedHTTPPool(HTTPConnectionPool):
+    ConnectionCls = _TrackedHTTPConnection  # pyright: ignore[reportAssignmentType]
+
+
+@final
+class _TrackedHTTPSPool(HTTPSConnectionPool):
+    ConnectionCls = _TrackedHTTPSConnection  # pyright: ignore[reportAssignmentType]
+
+
+class _DeadlineAdapter(HTTPAdapter):
+    """An HTTPAdapter whose connections name themselves to `_Deadline`."""
+
+    @override
+    def init_poolmanager(self, *args: Any, **kwargs: Any) -> None:
+        super().init_poolmanager(*args, **kwargs)
+        self.poolmanager.pool_classes_by_scheme = {
+            "http": _TrackedHTTPPool,
+            "https": _TrackedHTTPSPool,
+        }
 
 
 # --- browser-fingerprint transport ---------------------------------------------
@@ -982,7 +1088,7 @@ class Fetcher:
         # Size the connection pool to the threads sharing this Fetcher, so concurrent
         # fetches to one host reuse connections instead of churning (urllib3
         # "Connection pool is full").
-        adapter = HTTPAdapter(pool_connections=pool_size, pool_maxsize=pool_size)
+        adapter = _DeadlineAdapter(pool_connections=pool_size, pool_maxsize=pool_size)
         session.mount("https://", adapter)
         session.mount("http://", adapter)
         self._session = session
@@ -1058,7 +1164,7 @@ class Fetcher:
             if ip is None:
                 raise _FetchError(reason, host=host)
             # Fresh per-call session pinned to the validated IP (thread-safe).
-            with _PinDNS(host, ip):
+            with _PinDNS(host, ip), _Deadline(timeout, host):
                 with self._strike_failed_connect(host, gen):
                     resp = self._session.get(
                         current,
@@ -1175,11 +1281,11 @@ class Fetcher:
         headers = {"Range": range_header} if range_header else {}
         headers.update(_referer_for(url))
         try:
-            with _PinDNS(host, ip):
+            with _PinDNS(host, ip), _Deadline(SEGMENT_TIMEOUT, host):
                 resp = self._session.get(
                     url,
                     headers=headers,
-                    timeout=20,
+                    timeout=(CONNECT_TIMEOUT, SEGMENT_TIMEOUT),
                     stream=True,
                     allow_redirects=False,
                 )
@@ -1232,7 +1338,11 @@ class Fetcher:
                 outcome = reason
                 break
             try:
-                with _PinDNS(host, ip), self._strike_failed_connect(host, gen):
+                with (
+                    _PinDNS(host, ip),
+                    _Deadline(timeout, host),
+                    self._strike_failed_connect(host, gen),
+                ):
                     resp = self._session.post(
                         url,
                         data=body,
