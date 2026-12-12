@@ -230,8 +230,10 @@ The app is two phases, decoupled by the live catalogue (`app.LiveCatalogue`):
   dedup can merge it (`yt:<id>` for YouTube, `hls:<normalised>` for direct m3u8, the
   site's own cam id where its URLs vary — `feratel:`, `viewsurf:`, `hdontap:`, in
   `base.predisc_key` — and `None` = merged only with an identical `target_url`). A
-  site's key comes only from a URL on that site (`on_host`): another host's URL that
-  merely mentions a cam would otherwise merge into that cam and could take its place.
+  site's key comes only from a URL on that site (`on_host`), never from a URL that
+  merely mentions or wraps one, and a YouTube key is the video the URL plays (its path,
+  or `v=` on `/watch`): otherwise one URL could merge into another cam and take its
+  place.
   A source that finds one cam in several places of differing authority sets
   `Candidate.name_rank` on each copy rather than merging them itself. A source never
   puts a token it fetched into `target_url`: a target outlives the refresh that found

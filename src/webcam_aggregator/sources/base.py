@@ -9,7 +9,7 @@ from dataclasses import replace
 from datetime import UTC, datetime
 from html.entities import html5
 from typing import TYPE_CHECKING, Protocol
-from urllib.parse import unquote, urljoin, urlsplit
+from urllib.parse import parse_qs, unquote, urljoin, urlsplit
 
 from webcam_aggregator.fetch import OK
 from webcam_aggregator.hosts import on_host
@@ -28,6 +28,9 @@ _YT_VIDEO = re.compile(
     r"youtube(?:-nocookie)?\.com/(?:embed/|watch\?v=|live/)"
     r"(?!(?:videoseries|live_stream)\b)([A-Za-z0-9_-]{11})"
 )
+# The video a YouTube URL plays: its path, or `v=` on /watch, never a scan of the URL.
+_YT_ID_PATH = re.compile(r"/(?:embed|live)/([A-Za-z0-9_-]{11})/?")
+_YT_ID = re.compile(r"[A-Za-z0-9_-]{11}")
 _YT_PLAYLIST = re.compile(r"youtube(?:-nocookie)?\.com/embed\?list=([A-Za-z0-9_-]+)")
 _YT_CHANNEL = re.compile(
     r"youtube\.com/(channel/[A-Za-z0-9_-]+|@[A-Za-z0-9_.-]+)(?:/live)?"
@@ -136,30 +139,27 @@ def predisc_key(target: str) -> str | None:
     hdontap (`feratel:`, `viewsurf:`, `hdontap:`), and `hls:<normalised url>` for a
     direct m3u8.
     """
+    # a site's key only from a URL on that site, never one that merely mentions it
+    video = _youtube_id(target)
+    if video:
+        return f"yt:{video}"
+    for fq in _FERATEL_QUERY.finditer(target) if on_host(target, "feratel.com") else ():
+        cam = _CAM_PARAM.search(fq.group(1))
+        if cam:
+            return f"feratel:{cam.group(1)}"
+    if on_host(target, "joada.net") and "joada.net/embeded/" in target:
+        uuid = _JOADA_UUID.search(target)
+        if uuid:
+            return f"viewsurf:{uuid.group(1)}"
+    page = _HDONTAP_PAGE.match(target)
+    if page:
+        return f"hdontap:{page.group(1)}"
+    # worldcams' player wraps a direct playlist, which keys as that playlist
     t = (
         unquote(re.sub(r"^https?:.*?url=", "", target))
         if on_host(target, "worldcams.tv") and "player?url=" in target
         else target
     )
-    # a site's key only from a URL on that site, never one that merely mentions it
-    m = (
-        _YT_VIDEO.search(t)
-        if on_host(t, "youtube.com", "youtube-nocookie.com")
-        else None
-    )
-    if m:
-        return f"yt:{m.group(1)}"
-    for fq in _FERATEL_QUERY.finditer(t) if on_host(t, "feratel.com") else ():
-        cam = _CAM_PARAM.search(fq.group(1))
-        if cam:
-            return f"feratel:{cam.group(1)}"
-    if on_host(t, "joada.net") and "joada.net/embeded/" in t:
-        uuid = _JOADA_UUID.search(t)
-        if uuid:
-            return f"viewsurf:{uuid.group(1)}"
-    page = _HDONTAP_PAGE.match(t)
-    if page:
-        return f"hdontap:{page.group(1)}"
     if ".m3u8" in t:
         # Strip only unambiguous token params. NOT generic single-letter names like
         # `st`/`e` — those can be legitimate stream selectors, and stripping them
@@ -167,6 +167,21 @@ def predisc_key(target: str) -> str | None:
         norm = re.sub(r"[?&](token|expire|hdnts|wmsAuthSign)=[^&]*", "", t).rstrip("?&")
         return f"hls:{norm}"
     return None
+
+
+def _youtube_id(url: str) -> str | None:
+    """Return the id of the video a YouTube URL plays, else None."""
+    if not on_host(url, "youtube.com", "youtube-nocookie.com"):
+        return None
+    parts = urlsplit(url)
+    if parts.path == "/watch":
+        video = next(iter(parse_qs(parts.query).get("v", [])), "")
+    else:
+        m = _YT_ID_PATH.fullmatch(parts.path)
+        video = m.group(1) if m else ""
+    if not _YT_ID.fullmatch(video) or video in ("videoseries", "live_stream"):
+        return None
+    return video
 
 
 # Every title, and any other text read out of a page, goes through decode_entities:
