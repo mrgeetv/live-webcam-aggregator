@@ -963,7 +963,9 @@ Rules that must survive refactors:
   opens: a writer's close deletes the `-wal` and `-shm`, which are the evidence.
 
 **Security model:** every outbound fetch is validated by `fetch._validate_ip`
-(rejects non-http(s) and private/loopback/link-local/reserved IPs, and says which),
+(rejects non-http(s), and every IP that isn't publicly routable, and says which: an
+`is_global` allowlist, so the shared 100.64.0.0/10 space that tailnets and cloud
+metadata sit in is refused too),
 an 8 MB cap, and **per-hop redirect re-validation** in the `requests` `Fetcher`; proxied `/m` and `/s`
 URLs are HMAC-signed with their stream id (`signing.py`) so only server-emitted URLs are fetched,
 each under the cam it was issued for.

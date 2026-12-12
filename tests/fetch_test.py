@@ -638,6 +638,38 @@ def test_validate_ip_rejects_private(monkeypatch: pytest.MonkeyPatch) -> None:
     assert _validate_ip("http://internal.example/") == (None, "blocked-ip")
 
 
+@pytest.mark.parametrize(
+    "ip",
+    [
+        "100.64.0.1",  # shared address space: CGNAT, tailnets
+        "100.100.100.200",  # a cloud metadata endpoint inside it
+        "::ffff:100.64.0.1",
+        "fec0::1",  # deprecated IPv6 site-local, which ipaddress calls global
+        "64:ff9b::a00:1",  # NAT64 of 10.0.0.1
+        "224.0.0.1",
+    ],
+)
+def test_validate_ip_rejects_every_non_public_address(
+    monkeypatch: pytest.MonkeyPatch, ip: str
+) -> None:
+    monkeypatch.setattr(
+        "webcam_aggregator.fetch.socket.getaddrinfo",
+        lambda *_a, **_k: _mock_getaddrinfo(ip),
+    )
+    assert _validate_ip("http://internal.example/") == (None, "blocked-ip")
+
+
+@pytest.mark.parametrize("ip", ["8.8.8.8", "2606:4700::1", "64:ff9b::808:808"])
+def test_validate_ip_accepts_public_addresses(
+    monkeypatch: pytest.MonkeyPatch, ip: str
+) -> None:
+    monkeypatch.setattr(
+        "webcam_aggregator.fetch.socket.getaddrinfo",
+        lambda *_a, **_k: _mock_getaddrinfo(ip),
+    )
+    assert _validate_ip("http://cdn.example/") == (ip, "ok")
+
+
 def test_validate_ip_returns_public(monkeypatch: pytest.MonkeyPatch) -> None:
     """A safe public host resolves to a concrete IP that the caller will pin to."""
     monkeypatch.setattr(

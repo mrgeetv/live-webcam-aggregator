@@ -106,15 +106,22 @@ def thread_imap[T, R](
         yield from ex.map(fn, items, buffersize=4 * n)
 
 
+_NAT64 = ipaddress.ip_network("64:ff9b::/96")
+
+
 def _ip_is_unsafe(ip_str: str) -> bool:
+    """Refuse every address that isn't publicly routable.
+
+    An allowlist (`is_global`) rather than a list of private kinds, which misses the
+    shared space (100.64.0.0/10) that tailnets and cloud metadata sit in.
+    """
     ip = ipaddress.ip_address(ip_str)
-    return (
-        ip.is_private
-        or ip.is_loopback
-        or ip.is_link_local
-        or ip.is_reserved
-        or ip.is_multicast
-    )
+    if isinstance(ip, ipaddress.IPv6Address):
+        if ip in _NAT64:
+            return _ip_is_unsafe(str(ipaddress.IPv4Address(int(ip) & 0xFFFFFFFF)))
+        if ip.is_site_local:  # deprecated, but ipaddress counts it global
+            return True
+    return not ip.is_global or ip.is_multicast
 
 
 # Fetch outcome labels. Every failure gets one, so a source that comes back empty can
