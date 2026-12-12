@@ -466,6 +466,7 @@ class _Handler(BaseHTTPRequestHandler):
         )
         self.send_response(seg_status)
         self.send_header("Content-Type", seg_ct)
+        self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header("Accept-Ranges", "bytes")
         if seg_cr is not None:
             self.send_header("Content-Range", seg_cr)

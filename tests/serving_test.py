@@ -1042,6 +1042,55 @@ def test_serve_segment_valid_sig_relays_result() -> None:
     assert body == b"data"
 
 
+@pytest.mark.parametrize(
+    ("upstream_ct", "relayed_ct"),
+    [
+        ("video/mp2t", "video/mp2t"),
+        ("Video/MP4; codecs=avc1", "video/mp4"),
+        ("audio/aac", "audio/aac"),
+        ("application/octet-stream", "application/octet-stream"),
+        ("text/html; charset=utf-8", "application/octet-stream"),
+        ("image/svg+xml", "application/octet-stream"),
+        ("application/xhtml+xml", "application/octet-stream"),
+        ("", "application/octet-stream"),
+    ],
+)
+def test_serve_segment_relays_only_a_media_content_type(
+    upstream_ct: str, relayed_ct: str
+) -> None:
+    url = "https://edge01.balticlivecam.com/stream/cam/seg_001.ts"
+    _status, ct, _cr, _body = serve_segment(
+        ENTRY_ID,
+        url,
+        sign(ENTRY_ID, url),
+        fetch_segment=lambda _u, _r: ((200, upstream_ct, None, b"x"), "ok"),
+    )
+    assert ct == relayed_ct
+
+
+@pytest.mark.parametrize(
+    ("upstream_cr", "relayed_cr"),
+    [
+        ("bytes 0-10/100", "bytes 0-10/100"),
+        ("bytes */100", "bytes */100"),
+        ("bytes 0-10/*", "bytes 0-10/*"),
+        ("bytes 0-10/100\r\n X-Injected: 1", None),
+        ("pages 1-2/3", None),
+    ],
+)
+def test_serve_segment_relays_only_a_well_formed_content_range(
+    upstream_cr: str, relayed_cr: str | None
+) -> None:
+    url = "https://edge01.balticlivecam.com/stream/cam/seg_001.ts"
+    _status, _ct, cr, _body = serve_segment(
+        ENTRY_ID,
+        url,
+        sign(ENTRY_ID, url),
+        fetch_segment=lambda _u, _r: ((206, "video/mp2t", upstream_cr, b"x"), "ok"),
+    )
+    assert cr == relayed_cr
+
+
 def test_serve_segment_bad_sig_returns_403() -> None:
     url = "https://edge01.balticlivecam.com/stream/cam/seg_001.ts"
     status, _, cr, body = serve_segment(
@@ -1514,7 +1563,7 @@ def test_segment_upstream_error_is_relayed_and_logged(
             sign(ENTRY_ID, url),
             fetch_segment=lambda _u, _r: (upstream, "ok"),
         )
-    assert got == upstream
+    assert got == (403, "application/octet-stream", None, b"denied")
     assert [r.getMessage() for r in caplog.records] == [
         f"segment upstream http-403: {ENTRY_ID} -> https://cdn.x/cam/seg_1.ts"
     ]

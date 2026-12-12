@@ -249,6 +249,7 @@ def test_segment_valid_sig_returns_segment() -> None:
         body = resp.read()
         assert body == b"fakesegment"
         assert resp.getheader("Content-Type") == "video/mp2t"
+        assert resp.getheader("X-Content-Type-Options") == "nosniff"
         conn.close()
     finally:
         server.shutdown()
