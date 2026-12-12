@@ -417,3 +417,14 @@ def test_windy_survives_dead_api(tmp_path: Path) -> None:
             return None
 
     assert _targets(_windy(_Dead(), tmp_path / "s.db", _Clock())) == set()
+
+
+def test_windy_takes_no_more_cams_from_a_list_call_than_it_asked_for(
+    tmp_path: Path,
+) -> None:
+    cams: list[dict[str, object]] = [
+        {"id": 1000 + i, "title": f"c{i}", "location": {}} for i in range(40)
+    ]
+    f = _FakeFetch(cams)
+    _targets(_windy(f, tmp_path / "s.db", _Clock()))
+    assert sorted(f.stream_fetches) == [1000 + i for i in range(25)]

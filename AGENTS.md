@@ -230,7 +230,11 @@ The app is two phases, decoupled by the live catalogue (`app.LiveCatalogue`):
   dedup can merge it (`yt:<id>` for YouTube, `hls:<normalised>` for direct m3u8, the
   site's own cam id where its URLs vary — `feratel:`, `viewsurf:`, `hdontap:`, in
   `base.predisc_key` — and `None` = merged only with an identical `target_url`). A
-  source that finds one cam in several places of differing authority sets
+  site's key comes only from a URL on that site (`on_host`), never from a URL that
+  merely mentions or wraps one, and a YouTube key is the video the URL plays (its path,
+  or `v=` on `/watch`): otherwise one URL could merge into another cam and take its
+  place.
+  A source that finds one cam in several places of differing authority sets
   `Candidate.name_rank` on each copy rather than merging them itself. A source never
   puts a token it fetched into `target_url`: a target outlives the refresh that found
   it, so a baked-in token lapses while the catalogue still holds the cam. A CDN that
@@ -858,7 +862,9 @@ The app is two phases, decoupled by the live catalogue (`app.LiveCatalogue`):
   but ~70% international. The complete index is the `/world/spots/<region>` listings
   (paginated `/<n>`, Japan under `asia`): the sitemap names them, and each listing's
   links to its neighbours and the other regions are followed too, so a page the sitemap
-  lags on still gets read. The other indexes — `/spots/<slug>`, `/spots/area/<pref>`
+  lags on still gets read. The walk stops at 2000 listings or 50,000
+  cams, far above the site, with a WARNING, so listings that keep linking more pages
+  can't run a refresh for ever. The other indexes — `/spots/<slug>`, `/spots/area/<pref>`
   (Japan only), `/world/country/<cc>` and the zh-tw/th mirrors — are all subsets.
   Scrape the listing's `href="/spot/<uuid>"` links, NOT its `ItemList` JSON-LD, which
   is truncated short of the links on the page. Both map views load from the site's
@@ -963,10 +969,20 @@ Rules that must survive refactors:
   opens: a writer's close deletes the `-wal` and `-shm`, which are the evidence.
 
 **Security model:** every outbound fetch is validated by `fetch._validate_ip`
-(rejects non-http(s) and private/loopback/link-local/reserved IPs, and says which),
-an 8 MB cap, and **per-hop redirect re-validation** in the `requests` `Fetcher`; proxied `/m` and `/s`
+(rejects non-http(s), and every IP that isn't publicly routable, and says which: an
+`is_global` allowlist, IPv6 only within global unicast `2000::/3`, so the shared
+100.64.0.0/10 space that tailnets and cloud metadata sit in is refused too),
+an 8 MB cap (a redirect's body is never read: `fetch._Session` stops requests draining
+it, uncapped), **per-hop redirect re-validation** in the `requests` `Fetcher`, and a
+deadline on each whole exchange there (`fetch._Deadline`: the connect timeout plus four
+read timeouts), since requests' read timeout bounds each read and a host dripping bytes
+would otherwise hold a refresh slot or a serve thread for ever; proxied `/m` and `/s`
 URLs are HMAC-signed with their stream id (`signing.py`) so only server-emitted URLs are fetched,
-each under the cam it was issued for.
+each under the cam it was issued for. A relayed `/s` body is served on our origin, so it
+keeps the upstream's type only when no browser renders it as a page (audio, video, an
+HLS playlist, MP4, WebVTT; anything else, HTML, SVG and any `+xml` included, goes as
+`application/octet-stream`), with `nosniff`, and its `Content-Range` only when well
+formed.
 Titles and categories are scraped text, so `render_playlist` neutralises line breaks and
 `"` before writing `#EXTINF` — a newline in a title would otherwise inject a playlist line.
 **DNS-rebinding TOCTOU is now closed in-app** (no firewall needed): the `Fetcher`

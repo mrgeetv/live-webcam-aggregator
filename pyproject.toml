@@ -39,9 +39,18 @@ package = false
 paths = ["src/webcam_aggregator"]
 # 60 catches dead functions, attributes and fields, not just the unused imports the
 # linter and type checker already report. The HTTP and logging handler methods are
-# called by the stdlib, so they look unused; ignore them by name.
+# called by the stdlib, so they look unused, as do the attributes and methods
+# requests and urllib3 read off the session, pool classes and pool manager fetch.py
+# hands them; ignore them by name.
 min_confidence = 60
-ignore_names = ["do_GET", "log_message", "handleError"]
+ignore_names = [
+  "do_GET",
+  "log_message",
+  "handleError",
+  "ConnectionCls",
+  "pool_classes_by_scheme",
+  "get_redirect_target",
+]
 
 [tool.ruff]
 # Import roots: the package, the scripts the tests import, and the tests, which

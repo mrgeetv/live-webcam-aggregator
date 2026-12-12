@@ -308,7 +308,9 @@ routine dead-cam probes. Outcome labels: `ok`, `http-<status>`, `timeout`, `conn
 `dns-error`, `blocked-ip`, `bad-scheme`, `too-large`, `too-many-redirects`,
 `redirect-no-location`, `unexpected-redirect`, `host-backoff` (refused without a
 request — the host's backoff breaker is open, or the wait would exceed ~30s; see
-*Per-host pacing* below).
+*Per-host pacing* below). `timeout` also covers a fetch that outlived its whole-exchange
+deadline (the connect timeout plus four read timeouts, 85s by default): a host sending
+its answer a byte at a time.
 
 Each source also carries a coarse `status` (`ok` / `degraded` / `dead`). A **change**
 logs one line, so `grep WARNING` reads as an incident timeline rather than the same
