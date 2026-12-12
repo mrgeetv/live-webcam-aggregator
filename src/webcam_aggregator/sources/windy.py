@@ -93,7 +93,10 @@ def _cams_of(raw: str | None) -> tuple[int, list[dict[str, object]]] | None:
     total = doc.get("total")
     return (
         total if isinstance(total, int) else 0,
-        [c for c in cams if isinstance(c, dict)] if isinstance(cams, list) else [],
+        # no more than the call asked for, so a response can't grow the index
+        [c for c in cams[:_PAGE] if isinstance(c, dict)]
+        if isinstance(cams, list)
+        else [],
     )
 
 
