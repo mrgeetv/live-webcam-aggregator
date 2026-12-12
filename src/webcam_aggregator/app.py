@@ -108,6 +108,7 @@ if TYPE_CHECKING:
     from webcam_aggregator.sources.base import Source
 
 log = logging.getLogger("webcam-aggregator")
+_CONTROL_CHARS = {c: f"\\x{c:02x}" for c in (*range(0x20), *range(0x7F, 0xA0))}
 _HLS_CT = "application/vnd.apple.mpegurl"
 
 
@@ -531,7 +532,8 @@ class _Handler(BaseHTTPRequestHandler):
 
     @override
     def log_message(self, format: str, *args: Any) -> None:
-        log.debug(format, *args)
+        # the request line is the client's bytes: escape them as the stdlib's own does
+        log.debug("%s", (format % args).translate(_CONTROL_CHARS))
 
 
 def make_handler(

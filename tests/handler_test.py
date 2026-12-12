@@ -5,6 +5,7 @@ from __future__ import annotations
 import http.client
 import json
 import logging
+import socket
 import threading
 import time
 import urllib.parse
@@ -430,6 +431,25 @@ def test_health_suppression_cannot_be_triggered_by_a_crafted_path(
     finally:
         server.shutdown()
     assert "/playlist.m3u8" in caplog.text
+
+
+def test_the_access_log_escapes_control_characters(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """A request line can't write a terminal escape sequence into the log."""
+    catalogue, _ = _make_catalogue()
+    server, port = _start_server(catalogue)
+    try:
+        with caplog.at_level(logging.DEBUG, logger="webcam-aggregator"):
+            with socket.create_connection(("127.0.0.1", port), timeout=5) as sock:
+                sock.sendall(b"GET /x\x1b[2J\x08forged HTTP/1.0\r\n\r\n")
+                while sock.recv(4096):
+                    pass
+            _raw_get(port, "/playlist.m3u8")  # ordering barrier
+    finally:
+        server.shutdown()
+    assert "/x\\x1b[2J\\x08forged" in caplog.text
+    assert "\x1b" not in caplog.text
 
 
 def test_stream_reads_a_mid_file_range_as_a_player_carrying_on() -> None:
