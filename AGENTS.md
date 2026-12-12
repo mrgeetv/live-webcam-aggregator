@@ -968,9 +968,10 @@ Rules that must survive refactors:
 
 **Security model:** every outbound fetch is validated by `fetch._validate_ip`
 (rejects non-http(s), and every IP that isn't publicly routable, and says which: an
-`is_global` allowlist, so the shared 100.64.0.0/10 space that tailnets and cloud
-metadata sit in is refused too),
-an 8 MB cap, **per-hop redirect re-validation** in the `requests` `Fetcher`, and a
+`is_global` allowlist, IPv6 only within global unicast `2000::/3`, so the shared
+100.64.0.0/10 space that tailnets and cloud metadata sit in is refused too),
+an 8 MB cap (a redirect's body is never read: `fetch._Session` stops requests draining
+it, uncapped), **per-hop redirect re-validation** in the `requests` `Fetcher`, and a
 deadline on each whole exchange there (`fetch._Deadline`: the connect timeout plus four
 read timeouts), since requests' read timeout bounds each read and a host dripping bytes
 would otherwise hold a refresh slot or a serve thread for ever; proxied `/m` and `/s`

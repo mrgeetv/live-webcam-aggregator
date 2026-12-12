@@ -112,19 +112,21 @@ def thread_imap[T, R](
 
 
 _NAT64 = ipaddress.ip_network("64:ff9b::/96")
+_GLOBAL_UNICAST = ipaddress.ip_network("2000::/3")
 
 
 def _ip_is_unsafe(ip_str: str) -> bool:
     """Refuse every address that isn't publicly routable.
 
-    An allowlist (`is_global`) rather than a list of private kinds, which misses the
-    shared space (100.64.0.0/10) that tailnets and cloud metadata sit in.
+    An allowlist (`is_global`, and IPv6 only in global unicast) rather than a list of
+    private kinds, which misses the shared space (100.64.0.0/10) that tailnets and
+    cloud metadata sit in.
     """
     ip = ipaddress.ip_address(ip_str)
     if isinstance(ip, ipaddress.IPv6Address):
         if ip in _NAT64:
             return _ip_is_unsafe(str(ipaddress.IPv4Address(int(ip) & 0xFFFFFFFF)))
-        if ip.is_site_local:  # deprecated, but ipaddress counts it global
+        if ip not in _GLOBAL_UNICAST:  # ipaddress counts much unassigned space global
             return True
     return not ip.is_global or ip.is_multicast
 
@@ -379,6 +381,18 @@ class _TrackedHTTPPool(HTTPConnectionPool):
 @final
 class _TrackedHTTPSPool(HTTPSConnectionPool):
     ConnectionCls = _TrackedHTTPSConnection  # pyright: ignore[reportAssignmentType]
+
+
+class _Session(requests.Session):
+    """A Session that never reads a redirect's body.
+
+    Fetcher follows redirects itself, but requests still drains a redirect's body,
+    uncapped, to build `Response.next`, even with `allow_redirects=False`.
+    """
+
+    @override
+    def get_redirect_target(self, resp: requests.Response) -> str | None:
+        return None
 
 
 class _DeadlineAdapter(HTTPAdapter):
@@ -1078,7 +1092,7 @@ class Fetcher:
                 max(byte_cap, MAX_BYTES, SEGMENT_MAX_BYTES), keep_cookies=keep_cookies
             )
             return
-        session = requests.Session()
+        session = _Session()
         session.headers["User-Agent"] = UA
         # Not requests' default, which offers zstd where Python can decode it: a
         # CloudFront bot rule 403s that from a plain client.
