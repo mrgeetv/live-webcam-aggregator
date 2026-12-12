@@ -860,7 +860,9 @@ The app is two phases, decoupled by the live catalogue (`app.LiveCatalogue`):
   but ~70% international. The complete index is the `/world/spots/<region>` listings
   (paginated `/<n>`, Japan under `asia`): the sitemap names them, and each listing's
   links to its neighbours and the other regions are followed too, so a page the sitemap
-  lags on still gets read. The other indexes — `/spots/<slug>`, `/spots/area/<pref>`
+  lags on still gets read. The walk stops at 2000 listings or 50,000
+  cams, far above the site, with a WARNING, so listings that keep linking more pages
+  can't run a refresh for ever. The other indexes — `/spots/<slug>`, `/spots/area/<pref>`
   (Japan only), `/world/country/<cc>` and the zh-tw/th mirrors — are all subsets.
   Scrape the listing's `href="/spot/<uuid>"` links, NOT its `ItemList` JSON-LD, which
   is truncated short of the links on the page. Both map views load from the site's

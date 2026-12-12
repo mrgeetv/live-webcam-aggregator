@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import logging
 from typing import TYPE_CHECKING, override
 
 from webcam_aggregator.categories import _MAP  # pyright: ignore[reportPrivateUsage]
@@ -12,6 +13,8 @@ from webcam_aggregator.sources.tomarigi import (
 )
 
 if TYPE_CHECKING:
+    import pytest
+
     from webcam_aggregator.fetch import FetcherProtocol
 
 _SITEMAP_URL = "https://tomarigi.me/sitemap.xml"
@@ -237,3 +240,28 @@ def test_category_map_targets_are_real_map_keys() -> None:
     assert set(_CATEGORY_MAP.values()) <= set(_MAP)
     # the deliberately-uncategorised slugs must not also be mapped
     assert not (_UNCATEGORISED & set(_CATEGORY_MAP))
+
+
+def test_a_listing_walk_that_never_ends_stops_at_its_bound(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Listings that each link one more page are read only up to the bound."""
+    monkeypatch.setattr("webcam_aggregator.sources.tomarigi._MAX_LISTINGS", 50)
+    fetched: list[str] = []
+
+    class _Endless(_FakeFetcher):
+        @override
+        def get(self, url: str, _timeout: float = 20.0, /) -> str | None:
+            if url == _SITEMAP_URL:
+                return _sitemap(_ASIA)
+            if url == _SPOT:
+                return _page("one", "Cbp3Wg44fPo")
+            fetched.append(url)
+            n = int(url.rsplit("/", 1)[1]) if url != _ASIA else 1
+            return _listing(f"{_ASIA}/{n + 1}", _SPOT)
+
+    src = TomarigiSource(fetch=_Endless({}))
+    with caplog.at_level(logging.WARNING):
+        list(src.discover())
+    assert len(fetched) == 50
+    assert "listing walk hit its bound" in caplog.text
