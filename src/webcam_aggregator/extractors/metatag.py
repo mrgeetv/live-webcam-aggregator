@@ -33,7 +33,7 @@ class MetaTagExtractor:
         html = self._fetch(target_url)
         m = _OG.search(html)
         if not m:
-            # no URL in the message — see the aggregated-detail rule in AGENTS.md
+            # no URL in the message — see .claude/rules/extractors.md
             msg = "no og:video"
             raise ValueError(msg)
         url = m.group(1)

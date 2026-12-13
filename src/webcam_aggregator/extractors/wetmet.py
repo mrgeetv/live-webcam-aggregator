@@ -37,7 +37,7 @@ class WetmetResolver:
         body = self._fetch(target_url)
         m = next((r for r in _URL_RUN.finditer(body) if ".m3u8" in r.group(0)), None)
         if not m:
-            # no URL in the message — see the aggregated-detail rule in AGENTS.md
+            # no URL in the message — see .claude/rules/extractors.md
             msg = "wetmet: no m3u8 in widget frame"
             raise ValueError(msg)
         return Resolved(

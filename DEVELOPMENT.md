@@ -112,8 +112,8 @@ built on other base digests or from another commit, re-pushing `latest`, `vX`,
 `vX.Y` and `vX.Y.Z`; older releases' tags and prereleases (`:beta`) are never
 rebuilt. It also keeps one issue open, *Newer DHI base image tags available*, while dhi.io carries a newer
 python/alpine tag than the Dockerfile uses. It opens labelled `dependencies`,
-`docker` and `ready-for-agent`; those bumps are manual (see *Python Version
-Synchronization* in `AGENTS.md`), and the issue closes itself once they land.
+`docker` and `ready-for-agent`; those bumps are manual (see *Bumping the Python
+version* in `.claude/rules/dependencies.md`), and the issue closes itself once they land.
 Dependabot bumps deno's version weekly, holding back majors, and the uv image the
 build stage uses to export `uv.lock`.
 
@@ -678,6 +678,8 @@ This project uses [Conventional Commits](https://www.conventionalcommits.org/). 
 type(scope): description
 ```
 
-Types: `feat`, `fix`, `docs`, `chore`, `refactor`, `test`, `ci`
+Types: `feat` and `fix`, `perf`, `revert`, `refactor` cut a release (minor and patch);
+`docs`, `style`, `chore`, `test`, `build` and `ci` don't.
 
-Scopes: `docker`, `api`, `playlist`, `config`, `deps`, `ci`, `docs`
+Scopes (the commit hook rejects any other): `docker`, `api`, `playlist`, `scraper`,
+`config`, `deps`, `ci`, `docs`

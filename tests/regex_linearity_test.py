@@ -18,7 +18,7 @@ last), and a character one of the pattern's negated classes refuses.
 
 It is a heuristic: a pattern whose bad case needs some other shape gets through, so
 it backs up thinking about each new pattern rather than replacing it. The lesson in
-AGENTS.md lists the shapes and their fixes.
+.claude/rules/regex.md lists the shapes and their fixes.
 """
 
 import ast

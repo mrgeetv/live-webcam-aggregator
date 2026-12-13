@@ -35,7 +35,7 @@ class In2thebeachResolver:
             (r for r in _LOAD.finditer(body) if r.group(1).endswith(".m3u8")), None
         )
         if not m:
-            # no URL in the message — see the aggregated-detail rule in AGENTS.md
+            # no URL in the message — see .claude/rules/extractors.md
             msg = "in2thebeach: no stream in camviewer"
             raise ValueError(msg)
         return Resolved(url=m.group(1), stream_type="hls", ttl_seconds=None)

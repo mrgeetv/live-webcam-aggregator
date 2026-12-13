@@ -45,7 +45,7 @@ class BalticResolver:
         page = self._get(target_url)
         cam = _ID.search(page)
         if not cam:
-            # no URL in the message — see the aggregated-detail rule in AGENTS.md
+            # no URL in the message — see .claude/rules/extractors.md
             msg = "baltic: no camera id in target"
             raise ValueError(msg)
         fragment = self._post(
