@@ -37,7 +37,7 @@ _YT_CHANNEL = re.compile(
 )
 # A playlist is a whole URL-like run that holds `.m3u8`, tested after matching: a
 # greedy body before a required `.m3u8` re-scans the rest of the run from every `http`
-# in it, and `re` holds the GIL while it does (see the AGENTS.md regex lesson).
+# in it, and `re` holds the GIL while it does (see .claude/rules/regex.md).
 _URL_RUN = re.compile(r"https?:[\\/]+[^\"'\s\\]+")
 _WC_STREAMS = re.compile(
     r"""streams\[(\d+)\]\s*=\s*(["'])((?:\\.|(?!\2)[^\\\n])*+)\2"""

@@ -63,7 +63,7 @@ class IpcamliveResolver:
         addr = _ADDRESS.search(body)
         sid = _STREAMID.search(body)
         if not (addr and sid):
-            # no URL in the message — see the aggregated-detail rule in AGENTS.md
+            # no URL in the message — see .claude/rules/extractors.md
             msg = "ipcamlive: no address/streamid (offline?)"
             raise ValueError(msg)
         base = addr.group(1).rstrip("/")

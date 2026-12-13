@@ -171,7 +171,7 @@ jobs:
           body="dhi.io carries newer tags than the Dockerfile uses:
 
           ${report}
-          Bump them by hand, following *Python Version Synchronization* in \`AGENTS.md\`. This issue closes itself once nothing newer is left."
+          Bump them by hand, following *Bumping the Python version* in \`.claude/rules/dependencies.md\`. This issue closes itself once nothing newer is left."
           if [[ -n "$issue" ]]; then
             gh issue edit "$issue" --repo "$GITHUB_REPOSITORY" --body "$body"
           else
