@@ -53,7 +53,7 @@ repos:
       # same unchanged Dockerfile. Pinning the tag to match `rev:` makes the
       # image deterministic with the hook version.
       - id: hadolint-docker
-        entry: ghcr.io/hadolint/hadolint:v2.15.1 hadolint
+        entry: ghcr.io/hadolint/hadolint:v2.16.1 hadolint
 
   - repo: https://github.com/astral-sh/uv-pre-commit
     rev: 0.13.13
