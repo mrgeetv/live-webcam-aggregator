@@ -156,7 +156,9 @@ jobs:
               report+="- \`$image\` → $(printf "\`%s\` " "${newer_list[@]}")"$'\n'
             fi
           done <<< "$images"
+          # Only the bot's own issue: anyone can open one with the same title.
           issue=$(gh issue list --repo "$GITHUB_REPOSITORY" --state open \
+            --author app/github-actions \
             --search "in:title \"$ISSUE_TITLE\"" --json number,title \
             --jq "map(select(.title == \"$ISSUE_TITLE\")) | .[0].number // empty")
           if [[ -z "$report" ]]; then

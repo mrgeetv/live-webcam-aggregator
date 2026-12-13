@@ -266,6 +266,51 @@ def test_feratel_embeds_key_on_the_cam_id() -> None:
     )
 
 
+@pytest.mark.parametrize(
+    "mention",
+    [
+        "youtube.com/watch?v=aaaaaaaaaaa",
+        "webtv.feratel.com/webtv/?cam=5751",
+        "platforms5.joada.net/embeded/embeded.html?uuid=0b1c-2d3e",
+    ],
+)
+def test_a_site_key_comes_only_from_a_url_on_that_site(mention: str) -> None:
+    """Another host's URL that merely mentions a cam keys as its own stream."""
+    target = f"https://cdn.example/live.m3u8?ref={mention}"
+    assert predisc_key(target) == f"hls:{target}"
+
+
+def test_a_wrapped_url_keys_only_as_a_playlist() -> None:
+    """The worldcams player wraps direct HLS; what it wraps claims no site's key."""
+    wrapped = "https%3A%2F%2Fwww.youtube.com%2Fembed%2Faaaaaaaaaaa"
+    assert predisc_key(f"https://worldcams.tv/player?url={wrapped}") is None
+    hls = "https://cdn.example/live.m3u8"
+    assert predisc_key(f"https://worldcams.tv/player?url={hls}") == f"hls:{hls}"
+    assert predisc_key(f"https://other.example/player?url={hls}") == (
+        f"hls:https://other.example/player?url={hls}"
+    )
+
+
+@pytest.mark.parametrize(
+    ("url", "key"),
+    [
+        ("https://www.youtube.com/watch?feature=x&v=bbbbbbbbbbb", "yt:bbbbbbbbbbb"),
+        (
+            "https://www.youtube.com/watch?v=bbbbbbbbbbb&z=youtube.com/embed/aaaaaaaaaaa",
+            "yt:bbbbbbbbbbb",
+        ),
+        ("https://www.youtube.com/embed/aaaaaaaaaaa?autoplay=1", "yt:aaaaaaaaaaa"),
+        ("https://www.youtube-nocookie.com/embed/aaaaaaaaaaa", "yt:aaaaaaaaaaa"),
+        ("https://www.youtube.com/live/aaaaaaaaaaa?si=x", "yt:aaaaaaaaaaa"),
+        ("//www.youtube.com/embed/aaaaaaaaaaa", "yt:aaaaaaaaaaa"),
+        ("https://www.youtube.com/embed/videoseries?list=PLx", None),
+        ("https://www.youtube.com/x?y=youtube.com/embed/aaaaaaaaaaa", None),
+    ],
+)
+def test_a_youtube_key_is_the_video_the_url_plays(url: str, key: str | None) -> None:
+    assert predisc_key(url) == key
+
+
 def test_a_wowza_token_is_not_part_of_the_predisc_key() -> None:
     bare = "https://video-auth1.iol.pt/auth-beachcam/alvor/playlist.m3u8"
     tokened = f"{bare}?wmsAuthSign=c2VydmVyX3RpbWU9MQ=="

@@ -24,6 +24,20 @@ if TYPE_CHECKING:
 log = logging.getLogger("webcam-aggregator.serving")
 
 _HLS_CT = "application/vnd.apple.mpegurl"
+# What /s relays as the upstream's type: a relayed body is served on our origin, so
+# anything a browser could render as a document (HTML, SVG, XML) goes as bytes.
+_MEDIA_TYPE = re.compile(r"(?:video|audio)/[a-z0-9][a-z0-9.-]*")  # no +xml
+_INERT_TYPES = frozenset(
+    {
+        "application/octet-stream",
+        "binary/octet-stream",
+        "application/mp4",
+        "text/vtt",
+        _HLS_CT,
+        "application/x-mpegurl",
+    }
+)
+_CONTENT_RANGE = re.compile(r"bytes (?:[0-9]+-[0-9]+|\*)/(?:[0-9]+|\*)")
 
 
 class RepeatLimiter:
@@ -751,15 +765,22 @@ def serve_segment(
             loggable(upstream_url),
         )
         return (502, "text/plain", None, b"segment fetch failed")
-    if result[0] >= HTTPStatus.BAD_REQUEST:
+    status, content_type, content_range, body = result
+    media_type = content_type.split(";", 1)[0].strip().lower()
+    if not (_MEDIA_TYPE.fullmatch(media_type) or media_type in _INERT_TYPES):
+        media_type = "application/octet-stream"
+    if content_range is not None and not _CONTENT_RANGE.fullmatch(content_range):
+        content_range = None
+    result = (status, media_type, content_range, body)
+    if status >= HTTPStatus.BAD_REQUEST:
         # relayed as-is, so the player sees it too; an IP-bound or lapsed token
         # usually shows up here, as a 401/403/404 on every segment
         _log(
             logging.WARNING,
             sid,
-            str(result[0]),
+            str(status),
             "segment upstream http-%d: %s -> %s",
-            result[0],
+            status,
             sid,
             loggable(upstream_url),
         )

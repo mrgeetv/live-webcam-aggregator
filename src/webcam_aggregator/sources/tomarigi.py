@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import re
 from typing import TYPE_CHECKING, override
 
@@ -17,6 +18,8 @@ from webcam_aggregator.sources.base import (
 if TYPE_CHECKING:
     from collections.abc import Iterator
 
+log = logging.getLogger("webcam-aggregator.tomarigi")
+
 # The /world/spots/<region> listings (paginated /<n>) are the complete index: together
 # they link every cam, Japanese ones included (under asia). Both map views are
 # client-rendered off the site's /api/, which robots.txt disallows; the /spots/<slug>
@@ -28,6 +31,9 @@ _SITEMAP = f"{_SITE}/sitemap.xml"
 _LISTING_PATH = r"/world/spots/[a-z-]+(?:/\d+)?"
 _LISTING_LOC = re.compile(rf"<loc>https://tomarigi\.me({_LISTING_PATH})</loc>")
 _LISTING_HREF = re.compile(rf'href="({_LISTING_PATH})"')
+# Bounds on a walk whose pages keep linking more pages, well above the real site
+_MAX_LISTINGS = 2000
+_MAX_SPOTS = 50_000
 # The listing's own links, not its ItemList JSON-LD: the ItemList is truncated short
 # of the cams the page links.
 _SPOT_HREF = re.compile(r'href="(/spot/[0-9a-f-]{36})"')
@@ -99,12 +105,19 @@ class TomarigiSource(HtmlScraperSource[str]):
         listings: set[str] = set(_LISTING_LOC.findall(xml))
         read: set[str] = set()
         spots: set[str] = set()
-        while todo := sorted(listings - read):
+        while (todo := sorted(listings - read)) and len(spots) < _MAX_SPOTS:
+            todo = todo[: _MAX_LISTINGS - len(read)]
+            if not todo:
+                break
             read.update(todo)
             for html in thread_imap(self._fetch.get, [_SITE + p for p in todo]):
                 spots.update(_SPOT_HREF.findall(html or ""))
                 listings.update(_LISTING_HREF.findall(html or ""))
-        return sorted(_SITE + path for path in spots)
+                if len(spots) >= _MAX_SPOTS:
+                    break
+        if listings - read or len(spots) >= _MAX_SPOTS:
+            log.warning("%s: listing walk hit its bound; cams may be missed", self.name)
+        return sorted(_SITE + path for path in spots)[:_MAX_SPOTS]
 
     @override
     def _page_meta(self, html: str, url: str) -> tuple[str | None, str]:

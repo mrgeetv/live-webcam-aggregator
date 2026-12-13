@@ -638,6 +638,42 @@ def test_validate_ip_rejects_private(monkeypatch: pytest.MonkeyPatch) -> None:
     assert _validate_ip("http://internal.example/") == (None, "blocked-ip")
 
 
+@pytest.mark.parametrize(
+    "ip",
+    [
+        "100.64.0.1",  # shared address space: CGNAT, tailnets
+        "100.100.100.200",  # a cloud metadata endpoint inside it
+        "::ffff:100.64.0.1",
+        "fec0::1",  # deprecated IPv6 site-local, which ipaddress calls global
+        "64:ff9b::a00:1",  # NAT64 of 10.0.0.1
+        "::a00:1",  # IPv4-compatible 10.0.0.1
+        "::ffff:0:a00:1",  # SIIT 10.0.0.1
+        "200::1",  # outside 2000::/3, unassigned or overlay space
+        "5f00::1",
+        "224.0.0.1",
+    ],
+)
+def test_validate_ip_rejects_every_non_public_address(
+    monkeypatch: pytest.MonkeyPatch, ip: str
+) -> None:
+    monkeypatch.setattr(
+        "webcam_aggregator.fetch.socket.getaddrinfo",
+        lambda *_a, **_k: _mock_getaddrinfo(ip),
+    )
+    assert _validate_ip("http://internal.example/") == (None, "blocked-ip")
+
+
+@pytest.mark.parametrize("ip", ["8.8.8.8", "2606:4700::1", "64:ff9b::808:808"])
+def test_validate_ip_accepts_public_addresses(
+    monkeypatch: pytest.MonkeyPatch, ip: str
+) -> None:
+    monkeypatch.setattr(
+        "webcam_aggregator.fetch.socket.getaddrinfo",
+        lambda *_a, **_k: _mock_getaddrinfo(ip),
+    )
+    assert _validate_ip("http://cdn.example/") == (ip, "ok")
+
+
 def test_validate_ip_returns_public(monkeypatch: pytest.MonkeyPatch) -> None:
     """A safe public host resolves to a concrete IP that the caller will pin to."""
     monkeypatch.setattr(
@@ -1540,3 +1576,106 @@ def test_thread_imap_streams_in_order_without_running_ahead() -> None:
     time.sleep(0.2)  # ample time for an unbounded pool to finish all 200
     assert len(started) < 50
     assert list(results) == [i * 10 for i in range(1, 200)]
+
+
+# ---------------------------------------------------------------------------
+# A whole exchange has a deadline: a host dripping bytes can't hold a fetch
+# ---------------------------------------------------------------------------
+
+
+def _drip_server(head: bytes) -> tuple[http.server.HTTPServer, threading.Event]:
+    """Serve `head`, then one more byte every 20ms until the client goes."""
+    stop = threading.Event()
+
+    class _Handler(http.server.BaseHTTPRequestHandler):
+        def do_GET(self) -> None:
+            self.rfile.read(int(self.headers.get("Content-Length") or 0))
+            try:
+                self.wfile.write(head)
+                while not stop.wait(0.02):
+                    self.wfile.write(b"a")
+                    self.wfile.flush()
+            except OSError:
+                pass
+
+        def do_POST(self) -> None:
+            self.do_GET()
+
+        @override
+        def log_message(self, format: str, *args: object) -> None: ...
+
+    httpd = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
+    httpd.daemon_threads = True
+    threading.Thread(target=httpd.serve_forever, daemon=True).start()
+    return httpd, stop
+
+
+@pytest.mark.parametrize(
+    "head",
+    [
+        b"HTTP/1.1 200 OK\r\nX-Drip: ",  # the headers never end
+        b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n",  # nor does the body
+    ],
+    ids=["headers", "body"],
+)
+def test_a_dripping_host_times_out_on_every_kind_of_fetch(
+    monkeypatch: pytest.MonkeyPatch, head: bytes
+) -> None:
+    monkeypatch.setattr("webcam_aggregator.fetch._ip_is_unsafe", lambda _ip: False)
+    monkeypatch.setattr("webcam_aggregator.fetch.CONNECT_TIMEOUT", 0.1)
+    monkeypatch.setattr("webcam_aggregator.fetch.SEGMENT_TIMEOUT", 0.1)
+    httpd, stop = _drip_server(head)
+    url = f"http://127.0.0.1:{httpd.server_address[1]}/"
+    f = Fetcher(delay=0.0, retries=1)
+    outcomes: list[str] = []
+
+    def fetch_all() -> None:
+        outcomes.append(f.get_with_outcome(url, 0.1)[1])
+        outcomes.append(f.post_with_outcome(url, {"a": "b"}, timeout=0.1)[1])
+        outcomes.append(f.get_segment(url)[1])
+
+    worker = threading.Thread(target=fetch_all, daemon=True)
+    try:
+        worker.start()
+        worker.join(timeout=10)  # a missing deadline fails here, not by hanging
+        assert outcomes == ["timeout"] * 3
+    finally:
+        stop.set()
+        httpd.shutdown()
+
+
+def test_a_redirect_body_is_never_read(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A redirect is followed without reading its body, which no byte cap covers."""
+
+    class _Ok(http.server.BaseHTTPRequestHandler):
+        def do_GET(self) -> None:
+            self.send_response(200)
+            self.send_header("Content-Length", "2")
+            self.end_headers()
+            self.wfile.write(b"ok")
+
+        @override
+        def log_message(self, format: str, *args: object) -> None: ...
+
+    monkeypatch.setattr("webcam_aggregator.fetch._ip_is_unsafe", lambda _ip: False)
+    target = http.server.HTTPServer(("127.0.0.1", 0), _Ok)
+    threading.Thread(target=target.serve_forever, daemon=True).start()
+    location = f"http://127.0.0.1:{target.server_address[1]}/"
+    httpd, stop = _drip_server(  # a body that never ends
+        f"HTTP/1.1 302 Found\r\nLocation: {location}\r\n"
+        "Connection: close\r\n\r\n".encode()
+    )
+    url = f"http://127.0.0.1:{httpd.server_address[1]}/"
+    f = Fetcher(delay=0.0, retries=1)
+    got: list[tuple[str | None, str]] = []
+    worker = threading.Thread(
+        target=lambda: got.append(f.get_with_outcome(url, 0.5)), daemon=True
+    )
+    try:
+        worker.start()
+        worker.join(timeout=10)
+        assert got == [("ok", "ok")]
+    finally:
+        stop.set()
+        httpd.shutdown()
+        target.shutdown()

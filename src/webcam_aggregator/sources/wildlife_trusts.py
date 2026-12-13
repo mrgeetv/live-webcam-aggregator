@@ -300,7 +300,7 @@ class WildlifeTrustsSource:
     def _camstreamer_target(self, embed: str) -> str:
         """Return the YouTube video a camstreamer player wraps, else the player."""
         m = _YT_EMBED_URL.search(self._fetch.get(embed) or "")
-        video = (predisc_key(m.group(0)) or "") if m else ""
+        video = (predisc_key(f"https://{m.group(0)}") or "") if m else ""
         if video.startswith("yt:"):
             return f"https://www.youtube.com/watch?v={video[3:]}"
         return embed
