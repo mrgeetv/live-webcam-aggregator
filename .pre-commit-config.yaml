@@ -44,7 +44,7 @@ repos:
         args: ["--severity=warning"]
 
   - repo: https://github.com/hadolint/hadolint
-    rev: v2.15.1
+    rev: v2.16.1
     hooks:
       # The hook's default entry (ghcr.io/hadolint/hadolint hadolint) has no
       # image tag, which Docker resolves to :latest - an untracked moving
@@ -53,10 +53,10 @@ repos:
       # same unchanged Dockerfile. Pinning the tag to match `rev:` makes the
       # image deterministic with the hook version.
       - id: hadolint-docker
-        entry: ghcr.io/hadolint/hadolint:v2.15.1 hadolint
+        entry: ghcr.io/hadolint/hadolint:v2.16.1 hadolint
 
   - repo: https://github.com/astral-sh/uv-pre-commit
-    rev: 0.13.10
+    rev: 0.13.13
     hooks:
       # Fails the commit when uv.lock no longer matches pyproject.toml.
       - id: uv-lock
