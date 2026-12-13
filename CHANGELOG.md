@@ -2,6 +2,12 @@
 
 All notable changes to this project will be documented in this file. See [Conventional Commits](https://conventionalcommits.org) for commit guidelines.
 
+## [3.0.6](https://github.com/mrgeetv/live-webcam-aggregator/compare/v3.0.5...v3.0.6) (2026-12-13)
+
+### Bug Fixes
+
+* **scraper:** close the security review's findings ([#275](https://github.com/mrgeetv/live-webcam-aggregator/issues/275)) ([1c21cee](https://github.com/mrgeetv/live-webcam-aggregator/commit/1c21cee8119b9175f911ab22952cb6826aa48e5d))
+
 ## [3.0.5](https://github.com/mrgeetv/live-webcam-aggregator/compare/v3.0.4...v3.0.5) (2026-12-13)
 
 ### Bug Fixes
