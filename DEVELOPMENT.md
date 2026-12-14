@@ -239,7 +239,7 @@ live-webcam-aggregator/
 │   ├── check_hadolint_pin.py   # pre-commit: hadolint's image tag matches its rev
 │   └── check-python-version.sh
 ├── docs/agents/                # Agent-skill config: issue tracker, triage labels, domain docs
-├── tools/release/              # semantic-release versions (Dependabot-bumped, read by release.yml)
+├── tools/release/              # semantic-release + plugins (lockfile) and run.mjs, which release.yml runs
 ├── .github/workflows/          # CI/CD pipelines
 ├── Dockerfile                  # Container definition
 ├── docker-compose.yml          # Development compose file

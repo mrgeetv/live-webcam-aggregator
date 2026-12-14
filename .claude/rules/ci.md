@@ -10,6 +10,20 @@ paths:
 How `main`, `next` and the release workflow fit together is in
 `docs/agents/releases.md`.
 
+## The release job
+
+`release.yml` runs semantic-release itself: `actions/setup-node` on Node 26 (its
+floor), `npm ci` of `tools/release`, then `tools/release/run.mjs`, which runs it with
+`release.config.cjs` and writes the `new_release_*` outputs the image job reads. No
+semantic-release action: those run on GitHub's action-runtime Node, below that floor.
+
+CI never runs a release, so a release-tooling major is tried offline before it merges:
+a dry run of the commit-analyzer and release-notes-generator on a scratch bare clone
+(`repositoryUrl: file://…`, `dryRun: true`, `ci: false`, a tag or two deleted so there
+is something to release), in a `node:26` container (it needs git), once on the old
+`tools/release` and once on the new. The two release notes must match: preset 10
+silently ignored the old `hidden` key and showed every hidden section.
+
 GitHub's security features, all free on a public repo, run beside the pre-commit hooks:
 
 - **CodeQL** (`codeql.yml`): Python and the workflow files themselves (the `actions`

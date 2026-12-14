@@ -75,10 +75,10 @@ updates:
     commit-message:
       prefix: "chore(deps)"
 
-  # semantic-release and its plugins - Weekly on Friday. release.yml reads the
-  # versions from this package.json; nothing installs it. Majors are held: they track
-  # the Node version semantic-release-action runs on, and CI never runs a release, so
-  # a major that needs a newer Node would merge green and fail the next release.
+  # semantic-release and its plugins - Weekly on Friday. release.yml installs them from
+  # this lockfile. Majors are held: one can raise the Node floor or change the config
+  # (preset 10 renamed `hidden` to `effect`), and CI never runs a release, so it would
+  # merge green and break the next release. .claude/rules/ci.md says how to try one.
   - package-ecosystem: "npm"
     directory: "/tools/release"
     schedule:

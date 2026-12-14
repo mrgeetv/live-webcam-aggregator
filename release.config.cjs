@@ -90,37 +90,37 @@ const plugins = [
           {
             "type": "refactor",
             "section": "Code Refactoring",
-            "hidden": false
+            "effect": "bump"
           },
           {
             "type": "docs",
             "section": "Documentation",
-            "hidden": true
+            "effect": "hidden"
           },
           {
             "type": "style",
             "section": "Styles",
-            "hidden": true
+            "effect": "hidden"
           },
           {
             "type": "chore",
             "section": "Maintenance",
-            "hidden": false
+            "effect": "changelog"
           },
           {
             "type": "test",
             "section": "Tests",
-            "hidden": true
+            "effect": "hidden"
           },
           {
             "type": "build",
             "section": "Build System",
-            "hidden": true
+            "effect": "hidden"
           },
           {
             "type": "ci",
             "section": "CI/CD",
-            "hidden": true
+            "effect": "hidden"
           }
         ]
       }
