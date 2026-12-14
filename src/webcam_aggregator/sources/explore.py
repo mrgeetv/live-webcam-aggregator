@@ -13,11 +13,11 @@ if TYPE_CHECKING:
 
     from webcam_aggregator.fetch import FetcherProtocol
 
-# explore.org's livecams app pulls every stream from this CloudFront JSON (the `id_in`
+# explore.org's livecams app pulls every stream from this JSON (the `id_in`
 # filter is ignored — one call returns them all). Each live stream's `playlistUrl` is a
 # direct HLS on explore's MediaMTX edges, served by DirectHls; their segments are bound
 # to the fetcher's IP, hence the segment relay (`serving._PROXY_SEGMENT_HOSTS`).
-_API = "https://d3ll4jl6s7s24a.cloudfront.net/streams.json"
+_API = "https://streams.explore.org/streams.json"
 
 
 class ExploreOrgSource:

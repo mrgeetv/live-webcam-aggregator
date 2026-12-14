@@ -6,7 +6,7 @@ paths:
 
 # explore.org
 
-- **Source: `streams.json`** (`d3ll4jl6s7s24a.cloudfront.net`; the `id_in` filter is
+- **Source: `streams.json`** (`streams.explore.org`; the `id_in` filter is
   ignored, and one call returns all ~160). Keep `state == "live"` with a `.m3u8`
   `playlistUrl` (~120): a direct HLS on explore's **MediaMTX** edges
   (`mediamtx-N.<region>.gcp.prod.explore.org:8888`), served by `DirectHls`.
@@ -20,7 +20,7 @@ paths:
   `authentication error`. Fetched one at a time every cam plays; two at once already
   401s some, and a pause between master and child makes it far worse. That is why
   liveness never drops a cam on a 401 variant.
-- **When the source drops to `dns-error`:** the CloudFront hostname lives in the site's
+- **When the source drops to `dns-error`:** the feed's hostname lives in the site's
   Next.js bundle; grep the `/_next/static/chunks/*.js` of `explore.org/livecams` for
   `streams.json`.
 - **`streams.json` is complete.** The site's own catalogue
