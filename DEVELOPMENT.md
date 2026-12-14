@@ -347,6 +347,16 @@ tomarigi: the YouTube live check couldn't ask, so serving 5075 YouTube cam(s) fr
 tomarigi: the YouTube live check couldn't ask 2 refreshes in a row; 5309 YouTube cam(s) drop as unreachable
 ```
 
+The YouTube source vets its search hits before they become candidates
+(`.claude/rules/youtube.md`), so its `discovered` count is hits that passed. What it
+dropped is one `INFO` line per refresh, by reason (`topic`, `new`, `title`), and a
+failed vetting lookup is a `WARNING` after which that page's hits go through unvetted:
+
+```text
+youtube: 82 of 640 search hits are not cams (40x new, 30x title, 12x topic)
+youtube: couldn't vet 50 search hit(s) — HttpError: <HttpError 403 ...>
+```
+
 A Data API call that fails on its connection, as the pooled one does after the egress
 changes, is retried once on a fresh client and says so at `INFO`
 (`youtube: retrying on a fresh client after BrokenPipeError`); an API error is never

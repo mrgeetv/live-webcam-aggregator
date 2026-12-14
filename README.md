@@ -344,6 +344,9 @@ Tips:
   most effective way to filter out non-webcam noise.
 - Leave `SEARCH_QUERY` unset to use the built-in default (a broad webcam query with
   sensible exclusions already baked in).
+- Every search hit is vetted before it ships: games, shows, music and ambience loops
+  and walking tours are dropped even when they match the query (the YouTube source logs
+  how many). The query only decides what gets looked at.
 
 ## Filtering by category
 
@@ -364,10 +367,8 @@ Weather
 ```
 
 `Gaming`, `Film & Animation`, `Howto & Style` and `Comedy` come from YouTube's own
-taxonomy and are the usual culprits for junk sneaking through the search — live game
-streams, 24/7 cartoon loops, lottery-draw channels. `EXCLUDE_CATEGORIES` is the reliable
-way to drop them; `SEARCH_QUERY`'s `-gaming`-style exclusions only filter on title text,
-so they miss anything that doesn't say so in its title.
+taxonomy, which channels pick for themselves: real cams turn up under `Gaming` and
+`Sports` too, so excluding a YouTube category drops some cams along with the junk.
 
 `Other` is for cams a source left uncategorised *and* whose title gave no usable hint —
 when a source provides no category, the title is checked for a keyword (a species,

@@ -59,7 +59,7 @@ class _FakeClient:
         videos: list[_Response] | None = None,
     ) -> None:
         self._search = _Endpoint(search or [])
-        self._videos = _Endpoint(videos or [])
+        self._videos = _Endpoint(videos or [{"items": []}])
 
     def search(self) -> _Endpoint:
         return self._search
@@ -68,9 +68,15 @@ class _FakeClient:
         return self._videos
 
 
+# 2026-12-14T00:00:00Z, the fixed "now" the vetting tests date stream starts against.
+_NOW = 1797206400.0
+
+
 def _source(factory: Callable[[], object], query: str) -> YoutubeApiSource:
     """Build a source over a fake client standing in for googleapiclient's resource."""
-    return YoutubeApiSource(cast("Callable[[], YouTubeResource]", factory), query=query)
+    return YoutubeApiSource(
+        cast("Callable[[], YouTubeResource]", factory), query=query, clock=lambda: _NOW
+    )
 
 
 def _item(
@@ -80,6 +86,118 @@ def _item(
         "id": {"videoId": vid},
         "snippet": {"title": title, "publishedAt": published},
     }
+
+
+def _video(
+    vid: str,
+    *,
+    title: str = "Harbour Cam",
+    description: str = "",
+    channel: str = "Some Channel",
+    topics: tuple[str, ...] = (),
+    started: str = "2024-01-01T00:00:00Z",
+    tags: tuple[str, ...] = (),
+) -> dict[str, Any]:
+    """Build a live broadcast's videos.list item, with the fields the vetting reads."""
+    return {
+        "id": vid,
+        "snippet": {
+            "title": title,
+            "description": description,
+            "channelTitle": channel,
+            "tags": list(tags),
+            "liveBroadcastContent": "live",
+        },
+        "liveStreamingDetails": {"actualStartTime": started},
+        "topicDetails": {
+            "topicCategories": [f"https://en.wikipedia.org/wiki/{t}" for t in topics]
+        },
+    }
+
+
+def _vetted(*videos: dict[str, Any]) -> list[str]:
+    """Run discover over one search page holding `videos`; return the ids it yields."""
+    page = {"items": [_item(v["id"], v["snippet"]["title"]) for v in videos]}
+    client = _FakeClient(search=[page, {"items": []}], videos=[{"items": list(videos)}])
+    src = _source(lambda: client, "q")
+    return [c.predisc_key[3:] for c in src.discover() if c.predisc_key]
+
+
+def test_discover_drops_a_hit_whose_topic_is_never_a_cam() -> None:
+    game = _video(
+        "game0000001", title="Animal Crossing Island", topics=("Video_game_culture",)
+    )
+    show = _video("show0000001", title="The Conservative Circus", topics=("Politics",))
+    cam = _video("cam00000001", title="Harbour Cam", topics=("Tourism",))
+    assert _vetted(game, show, cam) == ["cam00000001"]
+
+
+def test_discover_asks_for_the_fields_it_vets_on() -> None:
+    client = _FakeClient(search=[{"items": [_item("cam00000001")]}, {"items": []}])
+    list(_source(lambda: client, "q").discover())
+    parts = str(client.videos().calls[0]["part"]).split(",")
+    assert {"snippet", "liveStreamingDetails", "topicDetails"} <= set(parts)
+
+
+def test_discover_drops_a_new_stream_that_never_mentions_a_cam() -> None:
+    talk = _video("talk0000001", title="Morning Show", started="2026-12-13T12:00:00Z")
+    new_cam = _video(
+        "newcam00001",
+        title="Playa del Albir",
+        description="24/7 webcam over the bay",
+        started="2026-12-13T12:00:00Z",
+    )
+    old_loop = _video(
+        "old00000001", title="Morning Show", started="2025-06-01T00:00:00Z"
+    )
+    assert _vetted(talk, new_cam, old_loop) == ["newcam00001", "old00000001"]
+
+
+def test_discover_drops_a_new_sports_broadcast_unless_its_title_names_a_cam() -> None:
+    match = _video(
+        "match000001",
+        title="Dum Dum Park Premier League",
+        description="live stream",
+        topics=("Cricket", "Sport"),
+        started="2026-12-13T12:00:00Z",
+    )
+    ballpark = _video(
+        "fenway00001",
+        title="Fenway Park Live Cam",
+        topics=("Baseball",),
+        started="2026-12-13T12:00:00Z",
+    )
+    assert _vetted(match, ballpark) == ["fenway00001"]
+
+
+def test_discover_drops_a_programme_title_unless_it_names_a_cam() -> None:
+    loop = _video("loop0000001", title="Relaxing Ocean Waves for Deep Sleep")
+    feeder = _video("feeder00001", title="Bird Feeder | Relaxing Nature Sounds")
+    tour = _video("tour0000001", title="Pattaya Beach Road Walking Tour")
+    film = _video("film0000001", title="The Best 4K Aquarium - Dive Into The Deep")
+    exhibit = _video("exhibit0001", title="Georgia Aquarium - Ocean Voyager")
+    assert _vetted(loop, feeder, tour, film, exhibit) == ["feeder00001", "exhibit0001"]
+
+
+def test_discover_yields_unvetted_when_the_lookup_fails(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    page = {"items": [_item("aaaaaaaaaaa"), _item("bbbbbbbbbbb")]}
+    client = _FakeClient(search=[page, {"items": []}], videos=[RuntimeError("down")])
+    with caplog.at_level(logging.WARNING):
+        cands = list(_source(lambda: client, "q").discover())
+    assert [c.predisc_key for c in cands] == ["yt:aaaaaaaaaaa", "yt:bbbbbbbbbbb"]
+    assert "couldn't vet 2 search hit(s) — RuntimeError: down" in caplog.text
+
+
+def test_discover_logs_how_many_hits_were_not_cams(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    game = _video("game0000001", topics=("Action_game",))
+    loop = _video("loop0000001", title="Relaxing Jazz")
+    with caplog.at_level(logging.INFO):
+        _vetted(game, loop, _video("cam00000001"))
+    assert "2 of 3 search hits are not cams (1x topic, 1x title)" in caplog.text
 
 
 def test_discover_walks_published_windows() -> None:

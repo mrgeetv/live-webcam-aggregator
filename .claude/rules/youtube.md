@@ -20,6 +20,34 @@ a huge `totalResults` but returns an empty page 3. `discover()` paginates by
 `videos.list` (1 unit) can succeed while `search.list` (100 units) fails, so "one
 YouTube call works" doesn't rule out quota.
 
+## Search hits are vetted before they are candidates
+
+A live search matches any word of a video's text, so beside the cams it returns talk
+shows ("Space X", "Cam Ward"), games, music and ambience loops, kids' channels and
+walking tours. `discover()` asks `videos.list` about each page of hits (1 unit a page)
+and drops the ones `_not_a_cam` names, logging the count by layer:
+
+- **`topic`**: a game, Entertainment, Film, Television_program or Politics topic in
+  `topicDetails`. No real cam carried one. YouTube's `categoryId` is no use here: real
+  cams sit in Gaming, Sports and News too.
+- **`new`**: a broadcast under 3 days old with no cam word in its title, description,
+  tags or channel name, or a new sports broadcast whose title names no cam. Cams keep
+  one broadcast going for weeks; shows start afresh each time.
+- **`title`**: a programme word in the title (sleep, relaxing, music, walking tour,
+  nursery…) unless the title also names a cam (`Bird Feeder Cam | Relaxing Nature
+  Sounds` stays).
+
+Only search hits are vetted, never the YouTube cams of curated sources: on those the
+same rule drops real cams (a town-hall or ballot-box cam under Politics, a city cam
+with a lofi soundtrack, an aquarium cam filed under Entertainment). Channel fields add nothing over the
+video's own, so no `channels.list` call. A failed lookup vets nothing and the hits go
+on to the live check.
+
+Tuned on a labelled set of live hits plus a fresh search, on which it caught most of
+the junk and dropped no real cam. The `title` list is the part that needs upkeep: a new
+kind of loop gets in until its word is added, and any word added must be checked
+against real cam titles first.
+
 ## A wedged googleapiclient connection survives retries
 
 httplib2's `Http.request` evicts a pooled connection **only** on `socket.timeout`. A
