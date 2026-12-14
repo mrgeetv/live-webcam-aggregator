@@ -65,7 +65,7 @@ _CAM_WORD = re.compile(
 _NOT_CAM_TITLE = re.compile(
     r"sleep|relax|ambien|meditat|white noise|\b\d{3}\s?hz\b|walking|virtual tour"
     r"|documentar|nursery|episodes?\b|music|jazz|bossa|hip hop|lofi|asmr|cartoon|kids"
-    r"|toddler|baby sensory|compilation|highlights|aquarium -|concert",
+    r"|toddler|baby sensory|compilation|highlights|mesmeri|dive into|concert",
     re.IGNORECASE,
 )
 # A cam keeps one broadcast going for weeks; a show starts fresh each time.

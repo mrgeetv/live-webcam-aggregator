@@ -174,7 +174,9 @@ def test_discover_drops_a_programme_title_unless_it_names_a_cam() -> None:
     loop = _video("loop0000001", title="Relaxing Ocean Waves for Deep Sleep")
     feeder = _video("feeder00001", title="Bird Feeder | Relaxing Nature Sounds")
     tour = _video("tour0000001", title="Pattaya Beach Road Walking Tour")
-    assert _vetted(loop, feeder, tour) == ["feeder00001"]
+    film = _video("film0000001", title="The Best 4K Aquarium - Dive Into The Deep")
+    exhibit = _video("exhibit0001", title="Georgia Aquarium - Ocean Voyager")
+    assert _vetted(loop, feeder, tour, film, exhibit) == ["feeder00001", "exhibit0001"]
 
 
 def test_discover_yields_unvetted_when_the_lookup_fails(
