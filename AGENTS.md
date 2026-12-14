@@ -2,18 +2,22 @@
 
 CLAUDE.md is a symlink to this file: edit AGENTS.md.
 
-This file holds what every task needs. The rest sits beside the code it governs:
+This file holds what every task needs. The rest sits beside the code it governs, in
+**`.claude/rules/*.md`**: each names the files it covers in its `paths:` frontmatter,
+and Claude Code loads it when a matching file is read or edited (any other agent: read
+the matching rules before changing those files). `.claude/rules/sites/` holds one file
+per site: how it's enumerated, what it serves, and what has bitten.
 
-- **`.claude/rules/*.md`**: the rules for one part of the code. Each names the files it
-  covers in its `paths:` frontmatter, and Claude Code loads it when a matching file is
-  read or edited. Any other agent: read the matching rules before changing those files.
-  `.claude/rules/sites/` holds one file per site: how it's enumerated, what it serves,
-  and what has bitten.
-- **`docs/agents/releases.md`**: `next` and breaking changes, merging a PR, syncing
-  `main` into `next`. Read it before merging a PR or starting a breaking change.
-- **`DEVELOPMENT.md`**: setup, the test commands, and what every log line means. Read
-  it when diagnosing a source or a stream from its logs, along with
-  `.claude/rules/diagnostics.md` and the site's rule.
+Work that opens no code file never triggers those loads, so these tasks start by
+reading their docs:
+
+| Task | Read first |
+| --- | --- |
+| Diagnosing a source or stream from logs, `/health` or the store | `.claude/rules/diagnostics.md`, `DEVELOPMENT.md` (*Debugging*), the site's `.claude/rules/sites/<site>.md` |
+| Merging a PR, starting a breaking change, syncing `main` into `next` | `docs/agents/releases.md` |
+| A failing CI run or release | `.claude/rules/ci.md`, `docs/agents/releases.md` |
+| Calling the YouTube Data API by hand (a query, a measurement) | `.claude/rules/youtube.md`: what each call costs in quota |
+| Setup, running the tests | `DEVELOPMENT.md` |
 
 **Leave the repo better than you found it.** Fix what you touch rather than building on
 known-bad code, and name any wart you leave for a separate change so it gets decided.
