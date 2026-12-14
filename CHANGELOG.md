@@ -2,6 +2,12 @@
 
 All notable changes to this project will be documented in this file. See [Conventional Commits](https://conventionalcommits.org) for commit guidelines.
 
+## [3.0.8](https://github.com/mrgeetv/live-webcam-aggregator/compare/v3.0.7...v3.0.8) (2026-12-14)
+
+### Bug Fixes
+
+* **scraper:** read explore's streams.json from its new host ([#283](https://github.com/mrgeetv/live-webcam-aggregator/issues/283)) ([a6dfd8b](https://github.com/mrgeetv/live-webcam-aggregator/commit/a6dfd8bad5f66ecacae85f1efb6165a5d497870f))
+
 ## [3.0.7](https://github.com/mrgeetv/live-webcam-aggregator/compare/v3.0.6...v3.0.7) (2026-12-14)
 
 ### Bug Fixes
