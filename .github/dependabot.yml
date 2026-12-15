@@ -55,6 +55,12 @@ updates:
     # docker stay on fix — those do change what ends up in the image.
     commit-message:
       prefix: "chore(deps)"
+    # Every codeql-action step in a workflow must run the same version, so they move
+    # in one PR.
+    groups:
+      codeql-action:
+        patterns:
+          - "github/codeql-action*"
 
   # pre-commit hooks - Weekly on Friday: each hook's rev. The Python tools run as
   # local hooks from the venv, so the uv block above bumps them. hadolint's pinned
