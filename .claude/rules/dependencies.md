@@ -40,7 +40,7 @@ tooling), which updates `pyproject.toml` and `uv.lock` together.
 | workflow `uses:` | Dependabot github-actions |
 | `.pre-commit-config.yaml` `rev:` | Dependabot pre-commit (it skips `repo: local` hooks, so a non-Python tool goes in its upstream hook repo; a Python one goes in the `dev` group and runs as a local `uv run` hook) |
 | hadolint's `entry:` image tag | by hand, in that Dependabot PR: `check-hadolint-pin` fails it until the tag matches `rev:` |
-| semantic-release + plugins | Dependabot npm on `tools/release/package.json` (not under `.github/`: Dependabot refuses npm changes there), which `release.yml` reads; majors by hand, with a semantic-release-action that runs the Node they need |
+| semantic-release + plugins | Dependabot npm on `tools/release/package.json` and its lockfile (not under `.github/`: Dependabot refuses npm changes there), which `release.yml` installs; majors by hand (`.claude/rules/ci.md`) |
 | deno and uv `FROM`s | Dependabot docker (deno majors held) |
 | DHI python bases: same-tag patches | `base-images.yml` rebuild (below) |
 | DHI python bases, `.python-version`, compose, pyright, `requires-python`: version bumps | by hand, prompted by `base-images.yml`'s issue (below) |

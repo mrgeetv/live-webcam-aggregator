@@ -26,26 +26,21 @@ jobs:
         with:
           fetch-depth: 0 # Need full history for semantic-release
 
-      # The versions live in tools/release/package.json, where Dependabot can bump them
-      # (it opens no npm PRs for files under .github/).
-      - name: Read release tool versions
-        id: tools
-        shell: bash
-        run: |
-          pkg=tools/release/package.json
-          echo "semantic=$(jq -er '.devDependencies["semantic-release"]' "$pkg")" >> "$GITHUB_OUTPUT"
-          {
-            echo "plugins<<EOF"
-            jq -er '.devDependencies | to_entries[] | select(.key != "semantic-release") | "\(.key)@\(.value)"' "$pkg"
-            echo "EOF"
-          } >> "$GITHUB_OUTPUT"
+      # semantic-release needs Node >= 26.13. It runs here rather than through a
+      # semantic-release action, since those run on the Node of GitHub's action runtime.
+      - name: Set up Node
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 26
+          cache: npm
+          cache-dependency-path: tools/release/package-lock.json
+
+      - name: Install release tools
+        run: npm ci --prefix tools/release --ignore-scripts --no-audit --no-fund
 
       - name: Semantic Release
         id: semantic
-        uses: cycjimmy/semantic-release-action@ad51787758d9654d5a75150a89a6fa9b3ccef95e # v8.1.4
-        with:
-          semantic_version: ${{ steps.tools.outputs.semantic }}
-          extra_plugins: ${{ steps.tools.outputs.plugins }}
+        run: node tools/release/run.mjs
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
