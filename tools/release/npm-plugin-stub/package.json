@@ -1,0 +1,8 @@
+{
+  "name": "@semantic-release/npm",
+  "version": "0.0.0-stub",
+  "private": true,
+  "description": "Stands in for the npm publish plugin, which release.config.cjs never loads, so the npm CLI it bundles is not installed.",
+  "type": "module",
+  "main": "index.js"
+}
