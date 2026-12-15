@@ -2,6 +2,12 @@
 
 All notable changes to this project will be documented in this file. See [Conventional Commits](https://conventionalcommits.org) for commit guidelines.
 
+## [3.0.10](https://github.com/mrgeetv/live-webcam-aggregator/compare/v3.0.9...v3.0.10) (2026-12-15)
+
+### Bug Fixes
+
+* **deps:** bump google-api-core from 2.45.0 to 2.46.0 in the python-runtime group across 1 directory ([#286](https://github.com/mrgeetv/live-webcam-aggregator/issues/286)) ([bcea8ee](https://github.com/mrgeetv/live-webcam-aggregator/commit/bcea8eefdcb5ad5d40856a714abe53fe8b2de813))
+
 ## [3.0.9](https://github.com/mrgeetv/live-webcam-aggregator/compare/v3.0.8...v3.0.9) (2026-12-14)
 
 ### Bug Fixes
