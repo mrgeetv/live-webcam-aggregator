@@ -17,6 +17,13 @@ floor), `npm ci` of `tools/release`, then `tools/release/run.mjs`, which runs it
 `release.config.cjs` and writes the `new_release_*` outputs the image job reads. No
 semantic-release action: those run on GitHub's action-runtime Node, below that floor.
 
+semantic-release depends on its npm publish plugin, which bundles the whole npm CLI
+(and its tar, glob and minimatch, which Dependabot alerts on) though the config never
+loads it. `tools/release/package.json` therefore installs `npm-plugin-stub` in its
+place: a direct `file:` dependency plus a `$` override, the only shape `npm ci`
+accepts. The stub throws on import, so configuring the npm plugin fails loudly until
+the stub is removed.
+
 CI never runs a release, so a release-tooling major is tried offline before it merges:
 a dry run of the commit-analyzer and release-notes-generator on a scratch bare clone
 (`repositoryUrl: file://…`, `dryRun: true`, `ci: false`, a tag or two deleted so there
