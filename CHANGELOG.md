@@ -2,6 +2,12 @@
 
 All notable changes to this project will be documented in this file. See [Conventional Commits](https://conventionalcommits.org) for commit guidelines.
 
+## [3.0.12](https://github.com/mrgeetv/live-webcam-aggregator/compare/v3.0.11...v3.0.12) (2026-12-15)
+
+### Bug Fixes
+
+* **deps:** bump denoland/deno from alpine-2.9.8 to alpine-2.9.9 ([#292](https://github.com/mrgeetv/live-webcam-aggregator/issues/292)) ([3ca5a6d](https://github.com/mrgeetv/live-webcam-aggregator/commit/3ca5a6d6c5aef582de36c9508bbca80145346f46))
+
 ## [3.0.11](https://github.com/mrgeetv/live-webcam-aggregator/compare/v3.0.10...v3.0.11) (2026-12-15)
 
 ### Bug Fixes
