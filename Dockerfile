@@ -10,7 +10,7 @@ ARG RUNTIME_IMAGE=dhi.io/python:3.15-alpine3.24
 # without a system /lib64 loader, on the musl Alpine runtime. Copying glibc over
 # /lib64 instead would hijack the system loader on any glibc runtime.
 # Written out, not an ARG: Dependabot only reads a FROM that names its image.
-FROM denoland/deno:alpine-2.9.8 AS deno_src
+FROM denoland/deno:alpine-2.9.9 AS deno_src
 # hadolint ignore=DL3018  # patchelf is a build-only tool; pinning it across deno base bumps is fragile
 RUN apk add --no-cache patchelf \
  && patchelf --set-interpreter /usr/local/lib/glibc/ld-linux-x86-64.so.2 \
