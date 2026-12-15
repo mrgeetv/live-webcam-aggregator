@@ -37,7 +37,7 @@ tooling), which updates `pyproject.toml` and `uv.lock` together.
 | Pin | Updated by |
 | --- | --- |
 | `pyproject.toml` dependencies + `uv.lock` | Dependabot uv, daily (yt-dlp skips the cooldown), transitive pins included; the `dev` group, which holds every Python tool the hooks run, bumps as `chore(deps)` |
-| workflow `uses:` | Dependabot github-actions |
+| workflow `uses:` | Dependabot github-actions (codeql-action's steps in one group: they must share a version) |
 | `.pre-commit-config.yaml` `rev:` | Dependabot pre-commit (it skips `repo: local` hooks, so a non-Python tool goes in its upstream hook repo; a Python one goes in the `dev` group and runs as a local `uv run` hook) |
 | hadolint's `entry:` image tag | by hand, in that Dependabot PR: `check-hadolint-pin` fails it until the tag matches `rev:` |
 | semantic-release + plugins | Dependabot npm on `tools/release/package.json` and its lockfile (not under `.github/`: Dependabot refuses npm changes there), which `release.yml` installs; majors by hand (`.claude/rules/ci.md`) |
