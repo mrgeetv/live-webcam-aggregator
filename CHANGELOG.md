@@ -2,6 +2,18 @@
 
 All notable changes to this project will be documented in this file. See [Conventional Commits](https://conventionalcommits.org) for commit guidelines.
 
+## [3.0.13](https://github.com/mrgeetv/live-webcam-aggregator/compare/v3.0.12...v3.0.13) (2026-12-19)
+
+### Bug Fixes
+
+* **deps:** bump astral-sh/uv from 0.13.15 to 0.14.0 ([#298](https://github.com/mrgeetv/live-webcam-aggregator/issues/298)) ([f9e7700](https://github.com/mrgeetv/live-webcam-aggregator/commit/f9e7700797935134b7c0fa033803ce36c95b7279))
+* **deps:** bump the python-runtime group across 1 directory with 11 updates ([#300](https://github.com/mrgeetv/live-webcam-aggregator/issues/300)) ([62a56a4](https://github.com/mrgeetv/live-webcam-aggregator/commit/62a56a4decca996e26ad226178c6905b841950b8))
+
+### Maintenance
+
+* **deps:** bump https://github.com/astral-sh/uv-pre-commit ([#295](https://github.com/mrgeetv/live-webcam-aggregator/issues/295)) ([a7f0887](https://github.com/mrgeetv/live-webcam-aggregator/commit/a7f0887643f46244e5fa572d9c8f6aaff7b7fae7))
+* **deps:** bump ruff from 0.17.6 to 0.17.7 in the python-dev group ([#299](https://github.com/mrgeetv/live-webcam-aggregator/issues/299)) ([3d558ef](https://github.com/mrgeetv/live-webcam-aggregator/commit/3d558ef8ea337041f728029d07d3823b409f377d))
+
 ## [3.0.12](https://github.com/mrgeetv/live-webcam-aggregator/compare/v3.0.11...v3.0.12) (2026-12-15)
 
 ### Bug Fixes
